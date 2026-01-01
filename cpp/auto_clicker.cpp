@@ -138,7 +138,7 @@ auto main() -> int
       .set_title( L"Auto Clicker" )
       .set_size( 50, 25, unsynced_mem_pool )
       .fix_size( true );
-    cpp_utils::console_ui ui{ con };
+    cpp_utils::console_ui ui{ con, unsynced_mem_pool };
     ui.add_back(
         "                   Auto Clicker\n\n\n"
         " (i) 全部设置后即可执行.\n"sv )
