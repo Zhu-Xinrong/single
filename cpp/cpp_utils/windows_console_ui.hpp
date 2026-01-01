@@ -1,13 +1,15 @@
 #pragma once
 #include <chrono>
-#include <deque>
 #include <functional>
+#include <memory_resource>
 #include <print>
 #include <ranges>
 #include <string>
 #include <thread>
 #include <utility>
 #include "compiler.hpp"
+#include "meta.hpp"
+#include "windows_app_tools.hpp"
 #include "windows_definitions.hpp"
 namespace cpp_utils
 {
@@ -32,10 +34,10 @@ namespace cpp_utils
             auto operator=( const func_args& ) noexcept -> func_args& = default;
             auto operator=( func_args&& ) noexcept -> func_args&      = default;
             func_args(
-              console_ui& parent_ui, const std::size_t node_index,
+              console_ui& parent_ui_ref, const std::size_t node_index_in_parent_ui,
               const MOUSE_EVENT_RECORD event = { {}, mouse::button_left, {}, {} } ) noexcept
-              : parent_ui{ parent_ui }
-              , node_index{ node_index }
+              : parent_ui{ parent_ui_ref }
+              , node_index{ node_index_in_parent_ui }
               , button_state{ event.dwButtonState }
               , ctrl_state{ event.dwControlKeyState }
               , event_flag{ event.dwEventFlags }
@@ -44,10 +46,10 @@ namespace cpp_utils
             func_args( func_args&& ) noexcept      = default;
             ~func_args() noexcept                  = default;
         };
-        using callback_t = std::variant< std::function< func_action() >, std::function< func_action( func_args ) > >;
+        using text_t = std::variant< std::string_view, std::pmr::string, std::string >;
+        using function_t
+          = std::variant< std::move_only_function< func_action() >, std::move_only_function< func_action( func_args ) > >;
       private:
-        static inline HANDLE std_input_handle_;
-        static inline HANDLE std_output_handle_;
         enum class console_attrs_selection_ : char
         {
             normal,
@@ -55,52 +57,54 @@ namespace cpp_utils
         };
         struct line_node_ final
         {
-            std::string text{};
-            callback_t func{};
+            text_t text{};
+            function_t func{};
             WORD default_attrs{ console_text::foreground_white };
             WORD intensity_attrs{ console_text::foreground_green | console_text::foreground_blue };
             WORD last_attrs{ console_text::foreground_white };
             COORD position{};
-            auto set_attrs( const WORD current_attrs ) noexcept
+            auto print_text() const
             {
-                SetConsoleTextAttribute( std_output_handle_, current_attrs );
-                last_attrs = current_attrs;
+                text.visit( []( const auto& line_text ) static { std::print( "{}", line_text ); } );
             }
             auto operator==( const COORD current_position ) const noexcept
             {
+                const auto text_size{ text.visit< std::size_t >( []( const auto& txt ) static noexcept { return txt.size(); } ) };
                 return position.Y == current_position.Y && position.X <= current_position.X
-                    && current_position.X < position.X + static_cast< SHORT >( text.size() );
+                    && current_position.X < position.X + static_cast< SHORT >( text_size );
             }
-            auto operator!=( const COORD current_position ) const noexcept
-            {
-                return !( *this == current_position );
-            }
-            auto operator=( const line_node_& ) noexcept -> line_node_& = default;
-            auto operator=( line_node_&& ) noexcept -> line_node_&      = default;
-            line_node_() noexcept                                       = default;
-            line_node_( const std::string_view text, callback_t& func, const WORD default_attrs, const WORD intensity_attrs ) noexcept
-              : text{ text }
-              , func{ std::move( func ) }
-              , default_attrs{ default_attrs }
-              , intensity_attrs{ intensity_attrs }
-              , last_attrs{ default_attrs }
+            auto operator=( const line_node_& ) -> line_node_&     = delete;
+            auto operator=( line_node_&& ) noexcept -> line_node_& = default;
+            line_node_() noexcept                                  = default;
+            line_node_( text_t& text_ref, function_t& func_ref, const WORD default_text_attrs, const WORD intensity_text_attrs ) noexcept
+              : text{ std::move( text_ref ) }
+              , func{ std::move( func_ref ) }
+              , default_attrs{ default_text_attrs }
+              , intensity_attrs{ intensity_text_attrs }
+              , last_attrs{ default_text_attrs }
             { }
             line_node_( const line_node_& )     = default;
             line_node_( line_node_&& ) noexcept = default;
             ~line_node_() noexcept              = default;
         };
-        std::deque< line_node_ > lines_{};
-        static auto show_cursor_( const WINBOOL is_show ) noexcept
+        std::pmr::vector< line_node_ > lines_;
+        const console& console_;
+        auto set_line_attrs_( line_node_& self, const WORD current_attrs ) noexcept
+        {
+            SetConsoleTextAttribute( console_.std_output_handle, current_attrs );
+            self.last_attrs = current_attrs;
+        }
+        auto show_cursor_( const WINBOOL is_show ) noexcept
         {
             CONSOLE_CURSOR_INFO cursor_data;
-            GetConsoleCursorInfo( std_output_handle_, &cursor_data );
+            GetConsoleCursorInfo( console_.std_output_handle, &cursor_data );
             cursor_data.bVisible = is_show;
-            SetConsoleCursorInfo( std_output_handle_, &cursor_data );
+            SetConsoleCursorInfo( console_.std_output_handle, &cursor_data );
         }
-        static auto set_console_attrs_( const console_attrs_selection_ attrs_selection ) noexcept
+        auto set_console_attrs_( const console_attrs_selection_ attrs_selection ) noexcept
         {
             DWORD attrs;
-            GetConsoleMode( std_input_handle_, &attrs );
+            GetConsoleMode( console_.std_input_handle, &attrs );
             switch ( attrs_selection ) {
                 case console_attrs_selection_::normal :
                     attrs |= ENABLE_QUICK_EDIT_MODE;
@@ -114,96 +118,86 @@ namespace cpp_utils
             }
             attrs |= ENABLE_MOUSE_INPUT;
             attrs |= ENABLE_LINE_INPUT;
-            SetConsoleMode( std_input_handle_, attrs );
+            SetConsoleMode( console_.std_input_handle, attrs );
         }
-        static auto get_cursor_() noexcept
+        auto get_cursor_() noexcept
         {
             CONSOLE_SCREEN_BUFFER_INFO console_data;
-            GetConsoleScreenBufferInfo( std_output_handle_, &console_data );
+            GetConsoleScreenBufferInfo( console_.std_output_handle, &console_data );
             return console_data.dwCursorPosition;
         }
-        static auto set_cursor( const COORD cursor_position ) noexcept
-        {
-            SetConsoleCursorPosition( std_output_handle_, cursor_position );
-        }
-        static auto get_event_( const bool is_move = true ) noexcept
+        auto get_event_( const bool is_move = true ) noexcept
         {
             using namespace std::chrono_literals;
             INPUT_RECORD record;
             DWORD reg;
             while ( true ) {
                 std::this_thread::sleep_for( 20ms );
-                ReadConsoleInputW( std_input_handle_, &record, 1, &reg );
+                ReadConsoleInputW( console_.std_input_handle, &record, 1, &reg );
                 if ( record.EventType == MOUSE_EVENT && ( is_move || record.Event.MouseEvent.dwEventFlags != mouse::move ) ) {
                     return record.Event.MouseEvent;
                 }
             }
         }
-        static auto write_( const std::string& text, const bool is_endl = false )
-        {
-            std::print( "{}", text );
-            if ( is_endl ) {
-                std::print( "\n" );
-            }
-        }
-        static auto rewrite_( const COORD cursor_position, const std::string& text )
+        auto rewrite_( const COORD cursor_position, const line_node_& line )
         {
             const auto [ console_width, console_height ]{ cursor_position };
-            SetConsoleCursorPosition( std_output_handle_, { 0, console_height } );
-            write_( std::string( console_width, ' ' ) );
-            SetConsoleCursorPosition( std_output_handle_, { 0, console_height } );
-            write_( text );
-            SetConsoleCursorPosition( std_output_handle_, { 0, console_height } );
+            SetConsoleCursorPosition( console_.std_output_handle, { 0, console_height } );
+            std::print(
+              "{}", std::pmr::string{ static_cast< std::size_t >( console_width ), ' ', lines_.get_allocator().resource() } );
+            SetConsoleCursorPosition( console_.std_output_handle, { 0, console_height } );
+            line.print_text();
+            SetConsoleCursorPosition( console_.std_output_handle, { 0, console_height } );
         }
         auto init_pos_()
         {
-            clear_console_traditional( std_output_handle_ );
+            console_.clear( lines_.get_allocator().resource() );
             for ( const auto back_ptr{ &lines_.back() }; auto& line : lines_ ) {
                 line.position = get_cursor_();
-                line.set_attrs( line.default_attrs );
-                write_( line.text, &line != back_ptr );
+                set_line_attrs_( line, line.default_attrs );
+                line.print_text();
+                if ( &line != back_ptr ) {
+                    std::print( "\n" );
+                }
             }
         }
         auto refresh_( const COORD hang_position )
         {
             for ( auto& line : lines_ ) {
                 if ( line == hang_position && line.last_attrs != line.intensity_attrs ) {
-                    line.set_attrs( line.intensity_attrs );
-                    rewrite_( line.position, line.text );
+                    set_line_attrs_( line, line.intensity_attrs );
+                    rewrite_( line.position, line );
                 }
                 if ( line != hang_position && line.last_attrs != line.default_attrs ) {
-                    line.set_attrs( line.default_attrs );
-                    rewrite_( line.position, line.text );
+                    set_line_attrs_( line, line.default_attrs );
+                    rewrite_( line.position, line );
                 }
             }
         }
+        static auto is_empty_function( const function_t& func ) noexcept
+        {
+            return func.visit< bool >( []( const auto& various_func ) static noexcept { return various_func == nullptr; } );
+        }
         auto invoke_func_( const MOUSE_EVENT_RECORD current_event )
         {
-            line_node_* target{ nullptr };
-            auto index{ 0uz };
-            for ( auto& line : lines_ ) {
-                if ( line == current_event.dwMousePosition ) {
-                    target = &line;
-                    break;
-                }
-                ++index;
-            }
-            if ( target == nullptr ) {
+            const auto target{ std::ranges::find_if( lines_, [ & ]( const line_node_& line ) noexcept
+            { return line == current_event.dwMousePosition; } ) };
+            if ( target == lines_.end() ) {
                 return func_back;
             }
-            if ( target->func.visit< bool >( []( const auto& func ) static { return func == nullptr; } ) ) {
+            if ( is_empty_function( target->func ) ) {
                 return func_back;
             }
-            clear_console_traditional( std_output_handle_ );
-            target->set_attrs( target->default_attrs );
+            console_.clear( lines_.get_allocator().resource() );
+            set_line_attrs_( *target, target->default_attrs );
             show_cursor_( FALSE );
             set_console_attrs_( console_attrs_selection_::locked );
             const auto value{ target->func.visit< func_action >( [ & ]< typename F >( F& func )
             {
-                if constexpr ( std::is_same_v< F, std::function< func_action() > > ) {
+                if constexpr ( std::is_same_v< F, std::move_only_function< func_action() > > ) {
                     return func();
-                } else if constexpr ( std::is_same_v< F, std::function< func_action( func_args ) > > ) {
-                    return func( func_args{ *this, index, current_event } );
+                } else if constexpr ( std::is_same_v< F, std::move_only_function< func_action( func_args ) > > ) {
+                    return func( func_args{ *this, static_cast< std::size_t >( target - lines_.begin() ), current_event } );
                 } else {
                     static_assert( false, "unknown callback!" );
                 }
@@ -214,11 +208,11 @@ namespace cpp_utils
             return value;
         }
       public:
-        constexpr auto empty() const noexcept
+        auto empty() const noexcept
         {
             return lines_.empty();
         }
-        constexpr auto size() const noexcept
+        auto size() const noexcept
         {
             return lines_.size();
         }
@@ -226,19 +220,23 @@ namespace cpp_utils
         {
             return lines_.max_size();
         }
-        auto& resize( const std::size_t size )
+        auto& reserve( const std::size_t size )
         {
-            lines_.resize( size );
+            lines_.reserve( size );
             return *this;
         }
-        auto& optimize_storage() noexcept
+        auto& shrink_to_fit() noexcept
         {
-            constexpr auto default_capacity{ std::string{}.capacity() };
             for ( auto& line : lines_ ) {
-                auto& text{ line.text };
-                if ( text.capacity() > text.size() && text.capacity() != default_capacity ) {
-                    text.shrink_to_fit();
-                }
+                line.text.visit( []< typename T >( T& line_text ) static
+                {
+                    constexpr auto default_text_capacity{ std::string{}.capacity() };
+                    if constexpr ( std::is_same_v< T, std::string > || std::is_same_v< T, std::pmr::string > ) {
+                        if ( line_text.capacity() != default_text_capacity && line_text.capacity() > line_text.size() ) {
+                            line_text.shrink_to_fit();
+                        }
+                    }
+                } );
             }
             lines_.shrink_to_fit();
             return *this;
@@ -249,45 +247,40 @@ namespace cpp_utils
             return *this;
         }
         auto& add_front(
-          const std::string_view text, callback_t func = {},
+          text_t text, function_t func = {},
           const WORD intensity_attrs = console_text::foreground_green | console_text::foreground_blue,
           const WORD default_attrs   = console_text::foreground_white )
         {
-            lines_.emplace_front(
-              text, func, default_attrs,
-              func.visit< bool >( []( const auto& func ) static { return func != nullptr; } ) ? intensity_attrs : default_attrs );
+            lines_.emplace( lines_.cbegin(), text, func, default_attrs, is_empty_function( func ) ? default_attrs : intensity_attrs );
             return *this;
         }
         auto& add_back(
-          const std::string_view text, callback_t func = {},
+          text_t text, function_t func = {},
           const WORD intensity_attrs = console_text::foreground_blue | console_text::foreground_green,
           const WORD default_attrs   = console_text::foreground_white )
         {
-            lines_.emplace_back(
-              text, func, default_attrs,
-              func.visit< bool >( []( const auto& func ) static { return func != nullptr; } ) ? intensity_attrs : default_attrs );
+            lines_.emplace_back( text, func, default_attrs, is_empty_function( func ) ? default_attrs : intensity_attrs );
             return *this;
         }
         auto& insert(
-          const std::size_t index, const std::string_view text, callback_t func = {},
+          const std::size_t index, text_t text, function_t func = {},
           const WORD intensity_attrs = console_text::foreground_green | console_text::foreground_blue,
           const WORD default_attrs   = console_text::foreground_white )
         {
             lines_.emplace(
-              lines_.cbegin() + index, text, func, default_attrs,
-              func.visit< bool >( []( const auto& func ) static { return func != nullptr; } ) ? intensity_attrs : default_attrs );
+              lines_.cbegin() + index, text, func, default_attrs, is_empty_function( func ) ? default_attrs : intensity_attrs );
             return *this;
         }
-        auto& edit_text( const std::size_t index, const std::string_view text )
+        auto& set_text( const std::size_t index, text_t text )
         {
             if constexpr ( is_debugging_build ) {
-                lines_.at( index ).text = text;
+                lines_.at( index ).text = std::move( text );
             } else {
-                lines_[ index ].text = text;
+                lines_[ index ].text = std::move( text );
             }
             return *this;
         }
-        auto& edit_func( const std::size_t index, callback_t func )
+        auto& set_func( const std::size_t index, function_t func )
         {
             if constexpr ( is_debugging_build ) {
                 lines_.at( index ).func = std::move( func );
@@ -296,7 +289,7 @@ namespace cpp_utils
             }
             return *this;
         }
-        auto& edit_intensity_attrs( const std::size_t index, const WORD intensity_attrs )
+        auto& set_intensity_attrs( const std::size_t index, const WORD intensity_attrs )
         {
             if constexpr ( is_debugging_build ) {
                 lines_.at( index ).intensity_attrs = intensity_attrs;
@@ -305,7 +298,7 @@ namespace cpp_utils
             }
             return *this;
         }
-        auto& edit_default_attrs( const std::size_t index, const WORD default_attrs )
+        auto& set_default_attrs( const std::size_t index, const WORD default_attrs )
         {
             if constexpr ( is_debugging_build ) {
                 lines_.at( index ).default_attrs = default_attrs;
@@ -316,7 +309,7 @@ namespace cpp_utils
         }
         auto& remove_front() noexcept
         {
-            lines_.pop_front();
+            lines_.erase( lines_.cbegin() );
             return *this;
         }
         auto& remove_back() noexcept
@@ -357,7 +350,7 @@ namespace cpp_utils
                     }
                 }
             }
-            clear_console_traditional( std_output_handle_ );
+            console_.clear( lines_.get_allocator().resource() );
             return *this;
         }
         auto& set_constraints( const bool is_hide_cursor, const bool is_lock_text ) noexcept
@@ -368,23 +361,14 @@ namespace cpp_utils
         }
         auto operator=( const console_ui& ) noexcept -> console_ui& = default;
         auto operator=( console_ui&& ) noexcept -> console_ui&      = default;
-        console_ui() noexcept
-        {
-            if ( std_input_handle_ == nullptr ) [[unlikely]] {
-                std_input_handle_ = GetStdHandle( console_handle_flag::std_input );
-            }
-            if ( std_output_handle_ == nullptr ) [[unlikely]] {
-                std_output_handle_ = GetStdHandle( console_handle_flag::std_output );
-            }
-        }
-        console_ui( const HANDLE std_input_handle, const HANDLE std_output_handle ) noexcept
-        {
-            std_input_handle_  = std_input_handle;
-            std_output_handle_ = std_output_handle;
-        }
-        console_ui( const console_ui& ) noexcept = default;
-        console_ui( console_ui&& ) noexcept      = default;
-        ~console_ui() noexcept                   = default;
+        console_ui( const console& console_info, std::pmr::memory_resource* const resource = std::pmr::get_default_resource() ) noexcept
+          : lines_{ resource }
+          , console_{ console_info }
+        { }
+        console_ui( console&&, std::pmr::memory_resource* const = std::pmr::get_default_resource() ) noexcept = delete;
+        console_ui( const console_ui& ) noexcept                                                              = default;
+        console_ui( console_ui&& ) noexcept                                                                   = default;
+        ~console_ui() noexcept                                                                                = default;
     };
 #else
 # error "must be compiled on the windows os"

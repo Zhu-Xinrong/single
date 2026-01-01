@@ -2,23 +2,23 @@
 #include <algorithm>
 #include <array>
 #include <concepts>
-#include <print>
+#include <string_view>
 #include "compiler.hpp"
+#include "meta.hpp"
 namespace cpp_utils
 {
     template < typename T >
     concept character
-      = std::same_as< std::decay_t< T >, char > || std::same_as< std::decay_t< T >, wchar_t >
-     || std::same_as< std::decay_t< T >, char8_t > || std::same_as< std::decay_t< T >, char16_t >
-     || std::same_as< std::decay_t< T >, char32_t >;
+      = std::same_as< std::remove_cv_t< T >, char > || std::same_as< std::remove_cv_t< T >, wchar_t >
+     || std::same_as< std::remove_cv_t< T >, char8_t > || std::same_as< std::remove_cv_t< T >, char16_t >
+     || std::same_as< std::remove_cv_t< T >, char32_t >;
     template < character T, std::size_t N >
         requires std::same_as< T, std::decay_t< T > >
-    class basic_const_string final
+    struct basic_const_string final
     {
-      private:
+        using char_type = T;
         std::array< T, N + 1 > storage_{};
-      public:
-        constexpr const auto& base() const noexcept
+        constexpr const auto& data() const noexcept
         {
             return storage_;
         }
@@ -78,16 +78,16 @@ namespace cpp_utils
                 return ( *this )[ index ];
             }
         }
-        constexpr operator std::basic_string_view< T >() const noexcept
+        constexpr auto view() const noexcept
         {
             return std::basic_string_view< T >{ c_str(), size() };
         }
-        consteval auto operator=( const basic_const_string< T, N >& ) -> basic_const_string< T, N >& = default;
-        auto operator=( basic_const_string< T, N >&& ) -> basic_const_string< T, N >&                = delete;
+        consteval auto operator=( const basic_const_string< T, N >& ) noexcept -> basic_const_string< T, N >& = default;
+        auto operator=( basic_const_string< T, N >&& ) noexcept -> basic_const_string< T, N >&                = delete;
         consteval basic_const_string( const T ( &str )[ N + 1 ] ) noexcept
         {
-            static_assert( str[ N ] == '\0' );
             std::ranges::copy( str, storage_.data() );
+            storage_.back() = '\0';
         }
         consteval basic_const_string( const std::array< T, N > str ) noexcept
         {
@@ -110,8 +110,7 @@ namespace cpp_utils
     using const_u16string = basic_const_string< char16_t, N >;
     template < std::size_t N >
     using const_u32string = basic_const_string< char32_t, N >;
-    template < auto C, std::size_t N >
-        requires character< decltype( C ) >
+    template < character auto C, std::size_t N >
     inline consteval auto make_repeated_const_string() noexcept
     {
         using T = decltype( C );
@@ -119,4 +118,33 @@ namespace cpp_utils
         str.fill( C );
         return basic_const_string{ str };
     }
+    template < character T, std::size_t... Ns >
+    inline consteval auto concat_const_string( const basic_const_string< T, Ns >... strings ) noexcept
+    {
+        std::array< T, ( Ns + ... ) > storage;
+        auto begin{ storage.data() };
+        ( [ & ]< std::size_t N >( basic_const_string< T, N > string ) consteval
+        {
+            std::ranges::copy( string.c_str(), string.c_str() + N, begin );
+            begin += N;
+        }( strings ), ... );
+        return basic_const_string{ storage };
+    }
+    namespace details
+    {
+        template < basic_const_string S >
+        struct split_const_string_impl
+        {
+          private:
+            template < std::size_t... Is >
+            static consteval auto impl_( std::index_sequence< Is... > )
+            {
+                return type_list< value_identity< S[ Is ] >... >{};
+            }
+          public:
+            using type = decltype( impl_( std::make_index_sequence< S.size() >{} ) );
+        };
+    }
+    template < basic_const_string S >
+    using split_const_string = typename details::split_const_string_impl< S >::type;
 }

@@ -1,31 +1,72 @@
 #pragma once
 #include <functional>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 namespace cpp_utils
 {
-    template < typename T >
-    using type_alloc = T;
-    template < typename T >
-    struct add_const_lvalue_reference final
+    template < typename... Fs >
+    struct overloads final : public Fs...
     {
-        using type = std::add_lvalue_reference_t< std::add_const_t< T > >;
+        using Fs::operator()...;
     };
-    template < typename T >
-    using add_const_lvalue_reference_t = add_const_lvalue_reference< T >::type;
+    template < typename... Fs >
+    overloads( Fs... ) -> overloads< Fs... >;
     template < bool Expr >
     concept test = Expr;
-    struct error final
-    { };
-    struct undefined final
-    { };
+    struct error_type final
+    {
+        auto operator=( const error_type& ) -> error_type&     = delete;
+        auto operator=( error_type&& ) noexcept -> error_type& = delete;
+        error_type()                                           = delete;
+        error_type( const error_type& )                        = delete;
+        error_type( error_type&& ) noexcept                    = delete;
+        ~error_type() noexcept                                 = delete;
+    };
     template < typename T >
-    concept common_type = !std::same_as< std::decay_t< T >, error > && !std::same_as< std::decay_t< T >, undefined >;
+    concept common_type = !std::same_as< std::decay_t< T >, error_type >;
+    template < typename T >
+    class type_identity final
+    {
+      public:
+        using type = T;
+        template < typename U >
+        consteval auto operator==( const type_identity< U > ) const noexcept
+        {
+            return std::is_same_v< T, U >;
+        }
+        template < typename U >
+        consteval auto operator!=( const type_identity< U > ) const noexcept
+        {
+            return !std::is_same_v< T, U >;
+        }
+        template < template < typename > typename Pred >
+            requires requires {
+                { Pred< T >::value } -> std::convertible_to< bool >;
+            }
+        static inline constexpr auto test{ Pred< T >::value };
+        template < template < typename > typename F >
+            requires requires { typename F< T >::type; }
+        using transform = type_identity< typename F< T >::type >;
+        template < template < typename > typename Pred, template < typename > typename F >
+            requires requires {
+                { Pred< T >::value } -> std::convertible_to< bool >;
+                typename F< T >::type;
+            }
+        using transform_if = type_identity< std::conditional_t< Pred< T >::value, typename F< T >::type, T > >;
+    };
+    template < auto V >
+    struct value_identity final
+    {
+        static inline constexpr auto value{ V };
+        using value_type = decltype( value );
+    };
     template < common_type... Ts >
     class type_list final
     {
       private:
-        static constexpr auto size_{ sizeof...( Ts ) };
-        static constexpr auto empty_{ size_ == 0uz };
+        static inline constexpr auto size_{ sizeof...( Ts ) };
+        static inline constexpr auto empty_{ size_ == 0uz };
         template < typename... Us >
         static consteval auto as_type_list_( std::tuple< Us... > ) -> type_list< Us... >;
         template < std::size_t Offset, std::size_t... Is >
@@ -46,30 +87,20 @@ namespace cpp_utils
         template < typename... ResultTs, typename T, typename... Rest >
         struct basic_unique_impl_< type_list< ResultTs... >, type_list< T, Rest... > > final
         {
-            static constexpr bool found{ ( std::is_same_v< T, ResultTs > || ... ) };
+            static inline constexpr auto found{ std::disjunction_v< std::is_same< T, ResultTs >... > };
             using next = std::conditional_t<
               found, basic_unique_impl_< type_list< ResultTs... >, type_list< Rest... > >,
               basic_unique_impl_< type_list< ResultTs..., T >, type_list< Rest... > > >;
             using type = typename next::type;
         };
-        template < typename >
-        struct concat_impl_ final
-        {
-            static_assert( false, "cannot concatenate type_list with non-type_list type" );
-        };
-        template < typename... Us >
-        struct concat_impl_< type_list< Us... > > final
-        {
-            using type = type_list< Ts..., Us... >;
-        };
         template < typename U >
-        struct type_is_ final
+        struct is_same_type_ final
         {
             template < typename T >
             using predicate = std::is_same< T, U >;
         };
         template < template < typename > typename Pred >
-        struct negate_ final
+        struct negate_pred_
         {
             template < typename T >
             using predicate = std::bool_constant< !Pred< T >::value >;
@@ -106,7 +137,7 @@ namespace cpp_utils
         struct at_impl_ final
         {
             static_assert( false, "index out of bounds" );
-            using type = error;
+            using type = error_type;
         };
         template < std::size_t I >
             requires test< ( I < size_ ) >
@@ -117,7 +148,41 @@ namespace cpp_utils
         template < std::size_t I >
         struct at_impl_< I, true > final
         {
-            using type = error;
+            using type = error_type;
+        };
+        template < std::size_t = 0uz, bool = empty_ >
+        struct front_impl_;
+        template < std::size_t _ >
+        struct front_impl_< _, false > final
+        {
+            using type = typename at_impl_< 0 >::type;
+        };
+        template < std::size_t _ >
+        struct front_impl_< _, true > final
+        {
+            using type = error_type;
+        };
+        template < std::size_t = 0uz, bool = empty_ >
+        struct back_impl_;
+        template < std::size_t _ >
+        struct back_impl_< _, false > final
+        {
+            using type = typename at_impl_< size_ - 1 >::type;
+        };
+        template < std::size_t _ >
+        struct back_impl_< _, true > final
+        {
+            using type = error_type;
+        };
+        template < typename... Us >
+        struct add_front_impl_ final
+        {
+            using type = type_list< Us..., Ts... >;
+        };
+        template < typename... Us >
+        struct add_back_impl_ final
+        {
+            using type = type_list< Ts..., Us... >;
         };
         template < std::size_t = 0uz, bool = empty_ >
         struct remove_front_impl_;
@@ -146,10 +211,12 @@ namespace cpp_utils
         template < std::size_t, std::size_t, bool = empty_ >
         struct sub_list_impl_;
         template < std::size_t Offset, std::size_t Count >
-            requires test< Offset + Count <= size_ >
         struct sub_list_impl_< Offset, Count, false > final
         {
-            using type = decltype( select_( offset_sequence_< Offset >( std::make_index_sequence< Count >{} ) ) );
+            static inline constexpr auto is_valid{ Offset + Count <= size_ };
+            static_assert( is_valid, "sub_list range out of bounds" );
+            using type = std::conditional_t<
+              is_valid, decltype( select_( offset_sequence_< Offset >( std::make_index_sequence< Count >{} ) ) ), error_type >;
         };
         template < std::size_t Offset, std::size_t Count >
         struct sub_list_impl_< Offset, Count, true > final
@@ -180,17 +247,77 @@ namespace cpp_utils
         {
             using type = type_list<>;
         };
-        template < template < typename > typename, bool = empty_ >
-        struct transform_impl_;
-        template < template < typename > typename F >
-        struct transform_impl_< F, false > final
+        template < std::size_t, std::size_t, bool = empty_ >
+        struct swap_impl_;
+        template < std::size_t I1, std::size_t I2 >
+        struct swap_impl_< I1, I2, true > final
         {
-            using type = type_list< typename F< Ts >::type... >;
+            static_assert( false, "swap index out of bounds" );
+            using type = error_type;
         };
-        template < template < typename > typename F >
-        struct transform_impl_< F, true > final
+        template < std::size_t I1, std::size_t I2 >
+        struct swap_impl_< I1, I2, false > final
+        {
+            static_assert( I1 < size_, "swap first index out of bounds" );
+            static_assert( I2 < size_, "swap second index out of bounds" );
+            using type_at_i1 = std::tuple_element_t< I1, std::tuple< Ts... > >;
+            using type_at_i2 = std::tuple_element_t< I2, std::tuple< Ts... > >;
+            template < std::size_t Index >
+            using get_swapped_type = std::conditional_t<
+              Index == I1, type_at_i2,
+              std::conditional_t< Index == I2, type_at_i1, std::tuple_element_t< Index, std::tuple< Ts... > > > >;
+            template < std::size_t... Is >
+            static consteval auto construct_swapped( std::index_sequence< Is... > ) -> type_list< get_swapped_type< Is >... >;
+            using type = decltype( construct_swapped( std::make_index_sequence< size_ >{} ) );
+        };
+        template < typename, typename >
+        struct concat_impl_;
+        template < typename... Ts1, typename... Ts2 >
+        struct concat_impl_< type_list< Ts1... >, type_list< Ts2... > > final
+        {
+            using type = type_list< Ts1..., Ts2... >;
+        };
+        template < typename T, typename SortedList, template < typename, typename > typename Pred >
+        struct basic_insert_sorted_impl_;
+        template < typename T, template < typename, typename > typename Pred >
+        struct basic_insert_sorted_impl_< T, type_list<>, Pred > final
+        {
+            using type = type_list< T >;
+        };
+        template < typename T, typename U, typename... Us, template < typename, typename > typename Pred >
+        struct basic_insert_sorted_impl_< T, type_list< U, Us... >, Pred > final
+        {
+            using type = std::conditional_t<
+              Pred< T, U >::value, type_list< T, U, Us... >,
+              typename concat_impl_< type_list< U >, typename basic_insert_sorted_impl_< T, type_list< Us... >, Pred >::type >::type >;
+        };
+        template < typename List, template < typename, typename > typename Pred >
+        struct basic_sort_impl_;
+        template < template < typename, typename > typename Pred >
+        struct basic_sort_impl_< type_list<>, Pred > final
         {
             using type = type_list<>;
+        };
+        template < typename T, template < typename, typename > typename Pred >
+        struct basic_sort_impl_< type_list< T >, Pred > final
+        {
+            using type = type_list< T >;
+        };
+        template < typename Head, typename... Rest, template < typename, typename > typename Pred >
+        struct basic_sort_impl_< type_list< Head, Rest... >, Pred > final
+        {
+            using sorted_rest = typename basic_sort_impl_< type_list< Rest... >, Pred >::type;
+            using type        = typename basic_insert_sorted_impl_< Head, sorted_rest, Pred >::type;
+        };
+        template < template < typename... > typename Template >
+        struct apply_impl_ final
+        {
+            using type = Template< Ts... >;
+        };
+        template < template < typename > typename F >
+        struct transform_impl_ final
+        {
+            using type = type_list< typename F< Ts >::type... >;
         };
         template < template < typename > typename, bool = empty_ >
         struct filter_impl_;
@@ -206,12 +333,12 @@ namespace cpp_utils
             using type = type_list<>;
         };
       public:
-        static constexpr auto size{ size_ };
-        static constexpr auto empty{ empty_ };
+        static inline constexpr auto size{ size_ };
+        static inline constexpr auto empty{ empty_ };
         template < typename U >
-        static constexpr auto contains{ ( std::is_same_v< U, Ts > || ... ) };
+        static inline constexpr auto contains{ std::disjunction_v< std::is_same< U, Ts >... > };
         template < typename U >
-        static constexpr auto count{ [] consteval
+        static inline constexpr auto count{ [] consteval
         {
             if constexpr ( empty ) {
                 return 0uz;
@@ -220,7 +347,7 @@ namespace cpp_utils
             }
         }() };
         template < template < typename > typename Pred >
-        static constexpr auto count_if{ [] consteval
+        static inline constexpr auto count_if{ [] consteval
         {
             if constexpr ( empty ) {
                 return 0uz;
@@ -229,20 +356,38 @@ namespace cpp_utils
             }
         }() };
         template < template < typename > typename Pred >
-        static constexpr auto all_of{ [] consteval
+        static inline constexpr auto all_of{ [] consteval
         {
-            if constexpr ( empty ) {
-                return false;
-            } else {
+            if constexpr ( std::disjunction_v< std::is_final< Pred< Ts > >... > ) {
                 return ( Pred< Ts >::value && ... );
+            } else {
+                return std::conjunction_v< Pred< Ts >... >;
             }
         }() };
         template < template < typename > typename Pred >
-        static constexpr auto any_of{ ( Pred< Ts >::value || ... ) };
+        static inline constexpr auto any_of{ [] consteval
+        {
+            if ( empty_ ) {
+                return true;
+            } else {
+                if constexpr ( std::disjunction_v< std::is_final< Pred< Ts > >... > ) {
+                    return ( Pred< Ts >::value || ... );
+                } else {
+                    return std::disjunction_v< Pred< Ts >... >;
+                }
+            }
+        }() };
         template < template < typename > typename Pred >
-        static constexpr auto none_of{ ( !Pred< Ts >::value && ... ) };
+        static inline constexpr auto none_of{ [] consteval
+        {
+            if constexpr ( std::disjunction_v< std::is_final< Pred< Ts > >... > ) {
+                return ( !Pred< Ts >::value && ... );
+            } else {
+                return std::conjunction_v< std::bool_constant< !Pred< Ts >::value >... >;
+            }
+        }() };
         template < template < typename > typename Pred >
-        static constexpr auto find_first_if{ [] consteval
+        static inline constexpr auto find_first_if{ [] consteval
         {
             if constexpr ( empty ) {
                 return size;
@@ -251,7 +396,7 @@ namespace cpp_utils
             }
         }() };
         template < template < typename > typename Pred >
-        static constexpr auto find_last_if{ [] consteval
+        static inline constexpr auto find_last_if{ [] consteval
         {
             if constexpr ( empty ) {
                 return size;
@@ -260,172 +405,114 @@ namespace cpp_utils
             }
         }() };
         template < template < typename > typename Pred >
-        static constexpr auto find_first_if_not{ find_first_if< negate_< Pred >::template predicate > };
+        static inline constexpr auto find_first_if_not{ find_first_if< negate_pred_< Pred >::template predicate > };
         template < template < typename > typename Pred >
-        static constexpr auto find_last_if_not{ find_last_if< negate_< Pred >::template predicate > };
+        static inline constexpr auto find_last_if_not{ find_last_if< negate_pred_< Pred >::template predicate > };
         template < typename U >
-        static constexpr auto find_first{ find_first_if< type_is_< U >::template predicate > };
+        static inline constexpr auto find_first{ find_first_if< is_same_type_< U >::template predicate > };
         template < typename U >
-        static constexpr auto find_last{ find_last_if< type_is_< U >::template predicate > };
+        static inline constexpr auto find_last{ find_last_if< is_same_type_< U >::template predicate > };
         template < std::size_t I >
-        using at    = at_impl_< I >::type;
-        using front = at< 0 >;
-        using back  = at< size - 1 >;
+        using at    = typename at_impl_< I >::type;
+        using front = typename front_impl_<>::type;
+        using back  = typename back_impl_<>::type;
         template < common_type... Us >
-        using add_front = type_list< Us..., Ts... >;
+        using add_front = typename add_front_impl_< Us... >::type;
         template < common_type... Us >
-        using add_back     = type_list< Ts..., Us... >;
-        using remove_front = remove_front_impl_<>::type;
-        using remove_back  = remove_back_impl_<>::type;
+        using add_back     = typename add_back_impl_< Us... >::type;
+        using remove_front = typename remove_front_impl_<>::type;
+        using remove_back  = typename remove_back_impl_<>::type;
         template < std::size_t Offset, std::size_t Count >
-        using sub_list = sub_list_impl_< Offset, Count >::type;
-        template < typename Other >
-        using concat  = typename concat_impl_< Other >::type;
-        using reverse = reverse_impl_<>::type;
-        using unique  = unique_impl_<>::type;
-        template < template < typename... > typename U >
-        using apply = U< Ts... >;
+        using sub_list = typename sub_list_impl_< Offset, Count >::type;
+        using reverse  = typename reverse_impl_<>::type;
+        using unique   = typename unique_impl_<>::type;
+        template < std::size_t I1, std::size_t I2 >
+        using swap = typename swap_impl_< I1, I2 >::type;
+        template < template < typename, typename > typename Pred >
+        using sort = typename basic_sort_impl_< type_list< Ts... >, Pred >::type;
+        template < template < typename... > typename Template >
+        using apply = typename apply_impl_< Template >::type;
         template < template < typename > typename F >
-        using transform = transform_impl_< F >::type;
+        using transform = typename transform_impl_< F >::type;
         template < template < typename > typename Pred >
-        using filter = filter_impl_< Pred >::type;
-    };
-    template < auto V >
-    struct value_wrapper final
-    {
-        static constexpr auto value{ V };
-    };
-    template < auto V >
-    class is_equal_to_value_wrapper final
-    {
-      private:
-        static consteval auto is_equal_( auto ) -> std::false_type;
-        template < auto W >
-            requires( V == W )
-        static consteval auto is_equal_( value_wrapper< W > ) -> std::true_type;
-      public:
-        template < typename W >
-        static constexpr auto value{ decltype( is_equal_( W{} ) )::value };
-    };
-    template < auto... Vs >
-    using make_fake_value_list = type_list< value_wrapper< Vs >... >;
-    namespace details
-    {
-        template < typename T >
-        struct remove_identity;
-        template < typename T >
-        struct remove_identity< std::type_identity< T > > final
-        {
-            using type = T;
-        };
-        template < typename T, std::size_t N >
-        inline consteval auto get_array_element_t( std::array< T, N > ) -> T;
-        template < typename T, std::size_t N >
-        inline consteval auto get_array_size( std::array< T, N > ) -> std::integral_constant< std::size_t, N >;
-        template < typename T, std::size_t N, std::array< T, N > Arr >
-        struct make_fake_value_list_from_array_impl final
-        {
-            using type = decltype( []< std::size_t... Is >( std::index_sequence< Is... > ) consteval
-            { return type_list< value_wrapper< Arr[ Is ] >... >{}; }( std::make_index_sequence< N >{} ) );
-        };
-        template < typename T, std::array< T, 0 > Arr >
-        struct make_fake_value_list_from_array_impl< T, 0, Arr > final
-        {
-            using type = type_list<>;
-        };
-    }
-    template < std::array Arr >
-    using make_fake_value_list_from_array = details::make_fake_value_list_from_array_impl<
-      decltype( details::get_array_element_t( Arr ) ), decltype( details::get_array_size( Arr ) )::value, Arr >::type;
-    template < typename, typename... >
-    struct function_traits final
-    {
-        using return_type = undefined;
-        using class_type  = undefined;
-        using args_type   = undefined;
-    };
-    template < typename R, typename... Args >
-    struct function_traits< R( Args... ) > final
-    {
-        using return_type = R;
-        using class_type  = undefined;
-        using args_type   = type_list< Args... >;
-    };
-    template < typename R, typename... Args >
-    struct function_traits< R ( * )( Args... ) > final
-    {
-        using return_type = R;
-        using class_type  = undefined;
-        using args_type   = type_list< Args... >;
-    };
-    template < typename R, typename T, typename... Args >
-    struct function_traits< R ( T::* )( Args... ) > final
-    {
-        using return_type = R;
-        using class_type  = T;
-        using args_type   = type_list< Args... >;
-    };
-    template < typename R, typename... Args >
-    struct function_traits< std::function< R( Args... ) > > final
-    {
-        using return_type = R;
-        using class_type  = undefined;
-        using args_type   = type_list< Args... >;
-    };
-    template < template < typename... > typename Template, typename T >
-    struct is_specialization_of final : std::false_type
-    { };
-    template < template < typename... > typename Template, typename... Args >
-    struct is_specialization_of< Template, Template< Args... > > final : std::true_type
-    { };
-    template < typename T >
-    struct matcher final
-    {
-        static constexpr auto matches{ false };
-        using result = void;
-    };
-    template < typename Specific, typename Result >
-    struct type_matcher final : matcher< Specific >
-    {
-        template < typename U >
-        static constexpr auto matches{ std::is_same_v< U, Specific > };
-        using result = Result;
-    };
-    template < template < typename... > typename Pattern, typename Result >
-    struct template_matcher final
-    {
-        template < typename T >
-        static constexpr auto matches{ is_specialization_of< Pattern, T >::value };
-        using result = Result;
-    };
-    template < typename Result >
-    struct default_matcher final
-    {
-        template < typename T >
-        static constexpr auto matches{ true };
-        using result = Result;
+        using filter = typename filter_impl_< Pred >::type;
     };
     namespace details
     {
-        template < typename, typename... >
-        struct match_impl;
-        template < typename T >
-        struct match_impl< T > final
+        template < typename, typename >
+        struct type_list_concat_impl final
         {
-            static_assert( sizeof( T ) == 0, "no matching pattern found" );
+            static_assert( false, "can only concatenate type_list types" );
+            using type = error_type;
         };
-        template < typename T, typename Matcher, typename... RestMatchers >
-        struct match_impl< T, Matcher, RestMatchers... > final
+        template < typename... Ts, typename... Us >
+        struct type_list_concat_impl< type_list< Ts... >, type_list< Us... > > final
         {
-            using type = std::conditional_t<
-              Matcher::template matches< T >, typename Matcher::result, typename match_impl< T, RestMatchers... >::type >;
+            using type = type_list< Ts..., Us... >;
+        };
+        template < typename List >
+        struct is_in_type_list final
+        {
+            template < typename T >
+            using predicate = std::bool_constant< List::template contains< T > >;
+        };
+        template < typename List >
+        struct is_not_in_type_list final
+        {
+            template < typename T >
+            using predicate = std::bool_constant< !List::template contains< T > >;
+        };
+        template < typename List1, typename List2 >
+        struct type_list_intersection_impl final
+        {
+            using type = typename List1::template filter< is_in_type_list< List2 >::template predicate >::unique;
+        };
+        template < typename List1, typename List2 >
+        struct type_list_difference_impl final
+        {
+            using type = typename List1::template filter< is_not_in_type_list< List2 >::template predicate >::unique;
         };
     }
-    template < typename T, typename... Matchers >
-    struct match final
+    template < typename List1, typename List2 >
+    using type_list_concat = typename details::type_list_concat_impl< List1, List2 >::type;
+    template < typename List1, typename List2 >
+    using type_list_intersection = typename details::type_list_intersection_impl< List1, List2 >::type;
+    template < typename List1, typename List2 >
+    using type_list_difference = typename details::type_list_difference_impl< List1, List2 >::type;
+    template < typename List1, typename List2 >
+    using type_list_symmetric_difference
+      = type_list_concat< type_list_difference< List1, List2 >, type_list_difference< List2, List1 > >::unique;
+    template < template < typename > typename F, common_type... Ts >
+    inline constexpr auto type_list_for_each( const type_list< Ts... > )
     {
-        using type = typename details::match_impl< T, Matchers... >::type;
+        ( F< Ts >{}, ... );
+    }
+    template < template < typename... > typename F, typename... Ts >
+    using apply_type = typename F< Ts... >::type;
+    template < template < auto... > typename F, auto... Vs >
+    inline constexpr auto apply_value{ F< Vs... >::value };
+    template < template < typename... > typename F, typename... Ts >
+    struct bind_front_type final
+    {
+        template < typename... Us >
+        using type = apply_type< F, Ts..., Us... >;
     };
-    template < typename T, typename... Matchers >
-    using match_t = typename match< T, Matchers... >::type;
+    template < template < auto... > typename F, auto... Vs >
+    struct bind_front_value final
+    {
+        template < auto... Ws >
+        static constexpr auto value{ apply_value< F, Vs..., Ws... > };
+    };
+    template < template < typename... > typename F, typename... Ts >
+    struct bind_back_type final
+    {
+        template < typename... Us >
+        using type = apply_type< F, Us..., Ts... >;
+    };
+    template < template < auto... > typename F, auto... Vs >
+    struct bind_back_value final
+    {
+        template < auto... Ws >
+        static constexpr auto value{ apply_value< F, Ws..., Vs... > };
+    };
 }
