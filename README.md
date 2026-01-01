@@ -18,7 +18,7 @@
 > 对于 [cpp](cpp) 下的任意 `.cpp` 文件, 推荐使用以下编译命令:
 > 
 > ```bash
-> g++ cpp/文件名 -Wall -Wextra -Weffc++ -Wpedantic -O3 -s -static -flto=auto -fno-rtti -fno-exceptions -ffunction-sections -fdata-sections "-Wl,--gc-sections" -std=gnu++26 -fexec-charset=gbk
+> g++ cpp/文件名 -DNDEBUG -static -pipe -finput-charset=utf-8 -fexec-charset=gbk -std=gnu++26 -Wall -Wextra -Weffc++ -Wpedantic -Wcast-align -Wlogical-op -Wredundant-decls -Wshadow -Wstrict-null-sentinel -DANSI -D_ANSI -Ofast -flto=auto -fuse-linker-plugin -fwhole-program -s -fvisibility=hidden -fvisibility-inlines-hidden -fno-rtti -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-common -ffunction-sections -fdata-sections -fno-semantic-interposition -fdevirtualize-at-ltrans -fipa-pta -fipa-ra -fipa-icf -fomit-frame-pointer -fno-plt -march=x86-64 -mtune=generic -msse3 -mfpmath=sse "-Wl,--gc-sections,--strip-all,--as-needed,--no-insert-timestamp,--pic-executable,--dynamicbase,--nxcompat" -o output.exe
 > ```
 
 # 该库的其他贡献者
