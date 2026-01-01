@@ -39,7 +39,6 @@ auto clear_istream_buffer( std::istream& stream ) noexcept
 std::chrono::milliseconds sleep_time{};
 mouse_button current_mouse_button;
 int click_times{};
-int config_cnt{};
 auto execute( cpp_utils::console_ui::func_args args ) noexcept
 {
     args.parent_ui.set_constraints( true, true );
@@ -55,10 +54,12 @@ auto execute( cpp_utils::console_ui::func_args args ) noexcept
     }
     return func_back;
 }
-auto init_if_ok( const cpp_utils::console_ui::func_args& args ) noexcept
+auto init_if_ok( const cpp_utils::console_ui::func_args& args, const std::size_t idx ) noexcept
 {
     using namespace std::string_view_literals;
-    if ( ++config_cnt == 3 ) {
+    static bool is_ok[ 3 ]{};
+    is_ok[ idx ] = true;
+    if ( is_ok[ 0 ] && is_ok[ 1 ] && is_ok[ 2 ] ) {
         args.parent_ui.set_text( 0, "                   Auto Clicker\n\n"sv ).add_back( " > 执行 "sv, execute );
     }
 }
@@ -74,7 +75,7 @@ auto set_click_times( cpp_utils::console_ui::func_args args ) noexcept
         }
         std::print( "数据错误, 请重新输入: " );
     }
-    init_if_ok( args );
+    init_if_ok( args, 0 );
     return func_back;
 }
 auto set_sleep_time( cpp_utils::console_ui::func_args args ) noexcept
@@ -91,7 +92,7 @@ auto set_sleep_time( cpp_utils::console_ui::func_args args ) noexcept
         }
         std::print( "数据错误, 请重新输入: " );
     }
-    init_if_ok( args );
+    init_if_ok( args, 1 );
     return func_back;
 }
 auto set_button( cpp_utils::console_ui::func_args args ) noexcept
@@ -113,7 +114,7 @@ auto set_button( cpp_utils::console_ui::func_args args ) noexcept
         }
         std::print( "请输入错误, 请重新输入: " );
     }
-    init_if_ok( args );
+    init_if_ok( args, 2 );
     return func_back;
 }
 auto quit() noexcept
