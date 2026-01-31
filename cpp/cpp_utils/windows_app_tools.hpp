@@ -18,6 +18,7 @@
 #include <memory_resource>
 #include <numeric>
 #include <print>
+#include <ranges>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -25,7 +26,7 @@
 namespace cpp_utils
 {
 #if defined( _WIN32 ) || defined( _WIN64 )
-    inline auto to_string(
+    [[nodiscard]] inline auto to_string(
       const std::wstring_view str, const UINT charset,
       std::pmr::memory_resource* const resource = std::pmr::get_default_resource() ) noexcept
     {
@@ -37,11 +38,11 @@ namespace cpp_utils
         if ( size_needed == 0 ) {
             return std::pmr::string{ resource };
         }
-        std::pmr::string result{ static_cast< std::size_t >( size_needed - 1 ), '\0', resource };
+        std::pmr::string result{ static_cast< std::size_t >( size_needed ), '\0', resource };
         WideCharToMultiByte( charset, 0, str.data(), static_cast< int >( str.size() ), result.data(), size_needed, nullptr, nullptr );
         return result;
     }
-    inline auto to_wstring(
+    [[nodiscard]] inline auto to_wstring(
       const std::string_view str, const UINT charset,
       std::pmr::memory_resource* const resource = std::pmr::get_default_resource() ) noexcept
     {
@@ -61,7 +62,7 @@ namespace cpp_utils
     }
     namespace details
     {
-        inline auto stop_service_and_dependencies(
+        [[nodiscard]] inline auto stop_service_and_dependencies(
           const SC_HANDLE scm, const SC_HANDLE service, std::pmr::memory_resource* const resource ) noexcept -> DWORD
         {
             using namespace std::chrono_literals;
@@ -102,7 +103,7 @@ namespace cpp_utils
             }
             return result;
         }
-        inline auto start_service_and_dependencies(
+        [[nodiscard]] inline auto start_service_and_dependencies(
           const SC_HANDLE scm, const SC_HANDLE service, std::pmr::memory_resource* const resource ) noexcept -> DWORD
         {
             DWORD result{ ERROR_SUCCESS };
@@ -143,41 +144,94 @@ namespace cpp_utils
             return result;
         }
     }
-    inline auto terminate_process_by_name( const std::wstring_view process_name ) noexcept
+    [[nodiscard]] inline auto elevate_privilege() noexcept
     {
-        if ( process_name.empty() ) {
-            return static_cast< DWORD >( ERROR_INVALID_PARAMETER );
+        HANDLE token{ nullptr };
+        if ( !OpenProcessToken( GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token ) ) {
+            return false;
         }
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        if ( !LookupPrivilegeValueW( nullptr, L"" SE_DEBUG_NAME, &tp.Privileges[ 0 ].Luid ) ) {
+            CloseHandle( token );
+            return false;
+        }
+        tp.Privileges[ 0 ].Attributes = SE_PRIVILEGE_ENABLED;
+        const auto result{ AdjustTokenPrivileges( token, FALSE, &tp, sizeof( tp ), nullptr, nullptr ) };
+        CloseHandle( token );
+        return result != FALSE && GetLastError() != ERROR_NOT_ALL_ASSIGNED;
+    }
+    [[nodiscard]] inline auto terminate_process_by_handle( const HANDLE handle ) noexcept
+    {
+        return TerminateProcess( handle, 1 );
+    }
+    [[nodiscard]] inline auto terminate_process_by_pid( const DWORD pid ) noexcept
+    {
+        const auto process_handle{ OpenProcess( PROCESS_TERMINATE, FALSE, pid ) };
+        if ( process_handle == nullptr ) {
+            return ERROR_ACCESS_DENIED;
+        }
+        NTSTATUS status{ terminate_process_by_handle( process_handle ) };
+        CloseHandle( process_handle );
+        return status;
+    }
+    [[nodiscard]] inline auto terminate_process_by_name( const std::wstring_view process_name ) noexcept
+    {
         const auto process_snapshot{ CreateToolhelp32Snapshot( TH32CS_SNAPPROCESS, 0 ) };
         if ( process_snapshot == INVALID_HANDLE_VALUE ) {
-            return GetLastError();
+            return ERROR_NOT_FOUND;
         }
         PROCESSENTRY32W process_entry{};
-        process_entry.dwSize = sizeof( process_entry );
-        DWORD result{ ERROR_SUCCESS };
+        process_entry.dwSize = sizeof( PROCESSENTRY32W );
         bool is_found{ false };
+        NTSTATUS status{ ERROR_NOT_FOUND };
         if ( Process32FirstW( process_snapshot, &process_entry ) ) {
             do {
                 if ( _wcsicmp( process_entry.szExeFile, process_name.data() ) == 0 ) {
                     is_found = true;
-                    const auto process_handle{ OpenProcess( PROCESS_TERMINATE, FALSE, process_entry.th32ProcessID ) };
-                    if ( process_handle ) {
-                        if ( !TerminateProcess( process_handle, 1 ) ) {
-                            result = GetLastError();
-                        }
-                        CloseHandle( process_handle );
-                    } else {
-                        result = GetLastError();
+                    if ( terminate_process_by_pid( process_entry.th32ProcessID ) == ERROR_SUCCESS ) {
+                        status = ERROR_SUCCESS;
                     }
                 }
             } while ( Process32NextW( process_snapshot, &process_entry ) );
-        } else {
-            result = GetLastError();
         }
         CloseHandle( process_snapshot );
-        return is_found ? result : ERROR_NOT_FOUND;
+        return is_found ? ( status == ERROR_SUCCESS ? ERROR_SUCCESS : ERROR_ACCESS_DENIED ) : ERROR_NOT_FOUND;
     }
-    inline auto create_registry_key(
+    template < typename Range >
+        requires requires( const Range& range ) {
+            { *range.begin() } -> std::convertible_to< std::wstring_view >;
+            range.begin() != range.end();
+            range.empty();
+        }
+    [[nodiscard]] inline auto terminate_process_by_names( const Range& names ) noexcept
+    {
+        if ( names.empty() ) {
+            return ERROR_SUCCESS;
+        }
+        const auto process_snapshot{ CreateToolhelp32Snapshot( TH32CS_SNAPPROCESS, 0 ) };
+        if ( process_snapshot == INVALID_HANDLE_VALUE ) {
+            return ERROR_NOT_FOUND;
+        }
+        PROCESSENTRY32W process_entry{};
+        process_entry.dwSize = sizeof( PROCESSENTRY32W );
+        NTSTATUS status{ ERROR_NOT_FOUND };
+        if ( Process32FirstW( process_snapshot, &process_entry ) ) {
+            do {
+                for ( const auto& name : names ) {
+                    if ( _wcsicmp( process_entry.szExeFile, name.data() ) == 0 ) {
+                        if ( terminate_process_by_pid( process_entry.th32ProcessID ) == ERROR_SUCCESS ) {
+                            status = ERROR_SUCCESS;
+                        }
+                        break;
+                    }
+                }
+            } while ( Process32NextW( process_snapshot, &process_entry ) );
+        }
+        CloseHandle( process_snapshot );
+        return status == ERROR_SUCCESS ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+    }
+    [[nodiscard]] inline auto create_registry_key(
       const HKEY main_key, const std::wstring_view sub_key, const std::wstring_view value_name, const DWORD type,
       const BYTE* const data, const DWORD data_size ) noexcept
     {
@@ -187,30 +241,28 @@ namespace cpp_utils
         if ( result != ERROR_SUCCESS ) {
             return static_cast< DWORD >( result );
         }
-        result = RegSetValueExW( key_handle, value_name.empty() ? nullptr : value_name.data(), 0, type, data, data_size );
+        result = RegSetValueExW( key_handle, value_name.data(), 0, type, data, data_size );
         RegCloseKey( key_handle );
         return static_cast< DWORD >( result );
     }
-    inline auto delete_registry_key( const HKEY main_key, const std::wstring_view sub_key, const std::wstring_view value_name ) noexcept
+    [[nodiscard]] inline auto
+      delete_registry_key( const HKEY main_key, const std::wstring_view sub_key, const std::wstring_view value_name ) noexcept
     {
         HKEY key_handle;
         auto result{ RegOpenKeyExW( main_key, sub_key.data(), 0, KEY_WRITE, &key_handle ) };
         if ( result != ERROR_SUCCESS ) {
             return static_cast< DWORD >( result );
         }
-        result = RegDeleteValueW( key_handle, value_name.empty() ? nullptr : value_name.data() );
+        result = RegDeleteValueW( key_handle, value_name.data() );
         RegCloseKey( key_handle );
         return static_cast< DWORD >( result );
     }
-    inline auto delete_registry_tree( const HKEY main_key, const std::wstring_view sub_key ) noexcept
+    [[nodiscard]] inline auto delete_registry_tree( const HKEY main_key, const std::wstring_view sub_key ) noexcept
     {
         return static_cast< DWORD >( RegDeleteTreeW( main_key, sub_key.data() ) );
     }
-    inline auto set_service_status( const std::wstring_view service_name, const DWORD status_type ) noexcept
+    [[nodiscard]] inline auto set_service_status( const std::wstring_view service_name, const DWORD status_type ) noexcept
     {
-        if ( service_name.empty() ) {
-            return static_cast< DWORD >( ERROR_INVALID_PARAMETER );
-        }
         const auto scm{ OpenSCManagerW( nullptr, nullptr, SC_MANAGER_CONNECT ) };
         if ( scm == nullptr ) {
             return GetLastError();
@@ -231,12 +283,9 @@ namespace cpp_utils
         CloseServiceHandle( scm );
         return result;
     }
-    inline auto stop_service_with_dependencies(
+    [[nodiscard]] inline auto stop_service_with_dependencies(
       const std::wstring_view service_name, std::pmr::memory_resource* const resource = std::pmr::get_default_resource() ) noexcept
     {
-        if ( service_name.empty() ) {
-            return static_cast< DWORD >( ERROR_INVALID_PARAMETER );
-        }
         const auto scm{ OpenSCManagerW( nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE ) };
         if ( scm == nullptr ) {
             return GetLastError();
@@ -253,12 +302,9 @@ namespace cpp_utils
         CloseServiceHandle( scm );
         return result;
     }
-    inline auto start_service_with_dependencies(
+    [[nodiscard]] inline auto start_service_with_dependencies(
       const std::wstring_view service_name, std::pmr::memory_resource* const resource = std::pmr::get_default_resource() ) noexcept
     {
-        if ( service_name.empty() ) {
-            return static_cast< DWORD >( ERROR_INVALID_PARAMETER );
-        }
         const auto scm{ OpenSCManagerW( nullptr, nullptr, SC_MANAGER_CONNECT ) };
         if ( scm == nullptr ) {
             return GetLastError();
@@ -274,40 +320,7 @@ namespace cpp_utils
         CloseServiceHandle( scm );
         return result;
     }
-    inline auto reset_service_failure_action( const std::wstring_view service_name ) noexcept
-    {
-        if ( service_name.empty() ) {
-            return static_cast< DWORD >( ERROR_INVALID_PARAMETER );
-        }
-        using scm_handle = std::unique_ptr< std::remove_pointer_t< SC_HANDLE >, decltype( []( SC_HANDLE h ) static noexcept
-        {
-            if ( h != nullptr ) {
-                CloseServiceHandle( h );
-            }
-        } ) >;
-        scm_handle scm{ OpenSCManagerW( nullptr, nullptr, SC_MANAGER_CONNECT ) };
-        if ( scm.get() == nullptr ) {
-            return GetLastError();
-        }
-        scm_handle service{ OpenServiceW( scm.get(), service_name.data(), SERVICE_CHANGE_CONFIG ) };
-        if ( service.get() == nullptr ) {
-            return GetLastError();
-        }
-        constexpr DWORD actions_count{ 3 };
-        constexpr SC_ACTION non_action{ .Type{ SC_ACTION_NONE }, .Delay{ 0 } };
-        std::array< SC_ACTION, actions_count > actions{ non_action, non_action, non_action };
-        SERVICE_FAILURE_ACTIONSW service_fail_actions{
-          .dwResetPeriod{ 0 },
-          .lpRebootMsg{ nullptr },
-          .lpCommand{ nullptr },
-          .cActions{ actions_count },
-          .lpsaActions{ actions.data() } };
-        if ( !ChangeServiceConfig2W( service.get(), SERVICE_CONFIG_FAILURE_ACTIONS, &service_fail_actions ) ) {
-            return GetLastError();
-        }
-        return static_cast< DWORD >( ERROR_SUCCESS );
-    }
-    inline auto is_run_as_admin() noexcept
+    [[nodiscard]] inline auto is_run_as_admin() noexcept
     {
         BOOL is_admin;
         PSID admins_group;
@@ -341,7 +354,7 @@ namespace cpp_utils
         {
           public:
             HWND window_handle;
-            auto get_state() noexcept
+            [[nodiscard]] auto get_state() noexcept
             {
                 WINDOWPLACEMENT wp;
                 wp.length = sizeof( WINDOWPLACEMENT );
@@ -496,7 +509,7 @@ namespace cpp_utils
             SetConsoleCursorPosition( self.std_output_handle, top_left );
             return self;
         }
-        auto get_size() const noexcept
+        [[nodiscard]] auto get_size() const noexcept
         {
             CONSOLE_SCREEN_BUFFER_INFO info;
             GetConsoleScreenBufferInfo( std_output_handle, &info );
