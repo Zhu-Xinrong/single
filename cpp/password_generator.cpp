@@ -1,10 +1,10 @@
+#include <flat_map>
 #include <numeric>
 #include <print>
 #include <random>
 #include <ranges>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 auto make_password( const std::size_t length, const std::vector< char >& dic )
 {
@@ -32,13 +32,13 @@ auto show_help_info() noexcept
 auto main( const int argc, const char* const args[] ) -> int
 {
     constexpr auto error_info{ "Arguments failed! Please use '--help' to view the usage guide.\n" };
-    std::unordered_map< std::string_view, bool > options{
+    std::flat_map< std::string_view, bool > options{
       {"--no-capital-letters",    false},
       {"--no-lowercase-letters",  false},
       {"--no-numbers",            false},
       {"--no-special-characters", false}
     };
-    std::unordered_map< std::string_view, long long > settings{
+    std::flat_map< std::string_view, long long > settings{
       {"--password-length=",     16},
       {"--number-of-passwords=", 1 }
     };
