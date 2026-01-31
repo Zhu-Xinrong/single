@@ -91,5 +91,4 @@ auto main( const int argc, const char* const args[] ) -> int
     for ( std::remove_const_t< decltype( num_of_passwords ) > _{ 0 }; _ < num_of_passwords; ++_ ) {
         std::print( "{}\n", make_password( password_length, dic ) );
     }
-    return EXIT_SUCCESS;
 }
