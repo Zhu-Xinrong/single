@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+using namespace std::string_view_literals;
 auto make_password( const std::size_t length, const std::vector< char >& dic )
 {
     std::string password( length, '\0' );
@@ -33,18 +34,18 @@ auto main( const int argc, const char* const args[] ) -> int
 {
     constexpr auto error_info{ "Arguments failed! Please use '--help' to view the usage guide.\n" };
     std::flat_map< std::string_view, bool > options{
-      {"--no-capital-letters",    false},
-      {"--no-lowercase-letters",  false},
-      {"--no-numbers",            false},
-      {"--no-special-characters", false}
+      {"--no-capital-letters"sv,    false},
+      {"--no-lowercase-letters"sv,  false},
+      {"--no-numbers"sv,            false},
+      {"--no-special-characters"sv, false}
     };
     std::flat_map< std::string_view, long long > settings{
-      {"--password-length=",     16},
-      {"--number-of-passwords=", 1 }
+      {"--password-length="sv,     16},
+      {"--number-of-passwords="sv, 1 }
     };
     for ( int i{ 1 }; i < argc; ++i ) {
         const std::string_view current_args{ args[ i ] };
-        if ( current_args == "--help" ) {
+        if ( current_args == "--help"sv ) {
             show_help_info();
             return EXIT_SUCCESS;
         }
@@ -61,29 +62,28 @@ auto main( const int argc, const char* const args[] ) -> int
         return EXIT_FAILURE;
     }
     std::vector< char > dic;
-    if ( !options[ "--no-capital-letters" ] ) {
+    if ( !options[ "--no-capital-letters"sv ] ) {
         for ( const auto c : std::ranges::iota_view{ 'A', 'Z' + 1 } ) {
             dic.emplace_back( c );
         }
     }
-    if ( !options[ "--no-lowercase-letters" ] ) {
+    if ( !options[ "--no-lowercase-letters"sv ] ) {
         for ( const auto c : std::ranges::iota_view{ 'a', 'z' + 1 } ) {
             dic.emplace_back( c );
         }
     }
-    if ( !options[ "--no-numbers" ] ) {
+    if ( !options[ "--no-numbers"sv ] ) {
         for ( const auto c : std::ranges::iota_view{ '1', '9' + 1 } ) {
             dic.emplace_back( c );
         }
     }
-    if ( !options[ "--no-special-characters" ] ) {
-        for ( const auto c : R"(!"#$%&'()*+,-./:;<=>?@[\]^_`{|})" ) {
+    if ( !options[ "--no-special-characters"sv ] ) {
+        for ( const auto c : R"(!"#$%&'()*+,-./:;<=>?@[\]^_`{|})"sv ) {
             dic.emplace_back( c );
         }
-        dic.pop_back();
     }
-    const auto password_length{ settings[ "--password-length=" ] };
-    const auto num_of_passwords{ settings[ "--number-of-passwords=" ] };
+    const auto password_length{ settings[ "--password-length="sv ] };
+    const auto num_of_passwords{ settings[ "--number-of-passwords="sv ] };
     if ( num_of_passwords <= 0 || password_length <= 0 || dic.size() == 0 ) {
         std::print( error_info );
         return EXIT_FAILURE;
