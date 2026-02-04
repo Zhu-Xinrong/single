@@ -5,13 +5,20 @@
 #  include <tlhelp32.h>
 # endif
 #endif
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <psapi.h>
 #include <bit>
 #include <chrono>
 #include <concepts>
+#include <expected>
+#include <flat_map>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <numeric>
 #include <print>
+#include <ranges>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -19,60 +26,76 @@
 namespace cpp_utils
 {
 #if defined( _WIN32 ) || defined( _WIN64 )
+    [[nodiscard]] inline auto to_string(
+      const std::wstring_view str, const UINT charset,
+      std::pmr::memory_resource* const resource = std::pmr::get_default_resource() ) noexcept
+    {
+        if ( str.empty() ) {
+            return std::pmr::string{ resource };
+        }
+        const auto size_needed{
+          WideCharToMultiByte( charset, 0, str.data(), static_cast< int >( str.size() ), nullptr, 0, nullptr, nullptr ) };
+        if ( size_needed == 0 ) {
+            return std::pmr::string{ resource };
+        }
+        std::pmr::string result{ static_cast< std::size_t >( size_needed ), '\0', resource };
+        WideCharToMultiByte( charset, 0, str.data(), static_cast< int >( str.size() ), result.data(), size_needed, nullptr, nullptr );
+        return result;
+    }
+    [[nodiscard]] inline auto to_wstring(
+      const std::string_view str, const UINT charset,
+      std::pmr::memory_resource* const resource = std::pmr::get_default_resource() ) noexcept
+    {
+        using namespace std::string_literals;
+        if ( str.empty() ) {
+            return std::pmr::wstring{ resource };
+        }
+        const auto size_needed{ MultiByteToWideChar( charset, 0, str.data(), -1, nullptr, 0 ) };
+        if ( size_needed <= 0 ) {
+            return std::pmr::wstring{ resource };
+        }
+        std::pmr::wstring result{ static_cast< std::size_t >( size_needed - 1 ), L'\0', resource };
+        if ( !MultiByteToWideChar( charset, 0, str.data(), -1, result.data(), size_needed ) ) {
+            return std::pmr::wstring{ resource };
+        }
+        return result;
+    }
     namespace details
     {
-        template < UINT Charset >
-        inline auto to_wstring( const char* const str ) noexcept
-        {
-            using namespace std::string_literals;
-            if ( str == nullptr ) {
-                return L""s;
-            }
-            if ( str[ 0 ] == '\0' ) {
-                return L""s;
-            }
-            const auto size_needed{ MultiByteToWideChar( Charset, 0, str, -1, nullptr, 0 ) };
-            if ( size_needed <= 0 ) {
-                return L""s;
-            }
-            std::wstring result( size_needed, '\0' );
-            MultiByteToWideChar( Charset, 0, str, -1, result.data(), size_needed );
-            return result;
-        }
-        inline auto stop_service_and_dependencies( const SC_HANDLE scm, const SC_HANDLE service ) noexcept -> DWORD
+        [[nodiscard]] inline auto stop_service_and_dependencies(
+          const SC_HANDLE scm, const SC_HANDLE service, std::pmr::memory_resource* const resource ) noexcept -> DWORD
         {
             using namespace std::chrono_literals;
             DWORD result{ ERROR_SUCCESS };
-            SERVICE_STATUS status;
+            SERVICE_STATUS status{};
             DWORD bytes_needed{ 0 };
             if ( !QueryServiceConfigW( service, nullptr, 0, &bytes_needed ) && GetLastError() == ERROR_INSUFFICIENT_BUFFER ) {
-                const auto buffer{ std::make_unique< BYTE[] >( bytes_needed ) };
-                const auto config{ std::bit_cast< LPQUERY_SERVICE_CONFIGW >( buffer.get() ) };
+                std::pmr::vector< BYTE > buffer( bytes_needed, resource );
+                auto config{ std::bit_cast< LPQUERY_SERVICE_CONFIGW >( buffer.data() ) };
                 if ( QueryServiceConfigW( service, config, bytes_needed, &bytes_needed ) ) {
-                    if ( config->lpDependencies != nullptr && *config->lpDependencies != '\0' ) {
+                    if ( config->lpDependencies != nullptr && *config->lpDependencies != L'\0' ) {
                         auto dependency{ config->lpDependencies };
                         while ( *dependency != L'\0' ) {
                             const auto dependency_service{ OpenServiceW( scm, dependency, SERVICE_STOP | SERVICE_QUERY_STATUS ) };
                             if ( dependency_service != nullptr ) {
-                                const auto dependency_result{ stop_service_and_dependencies( scm, dependency_service ) };
-                                if ( dependency_result != ERROR_SUCCESS ) {
-                                    result = dependency_result;
+                                const auto dep_result{ stop_service_and_dependencies( scm, dependency_service, resource ) };
+                                if ( dep_result != ERROR_SUCCESS && result == ERROR_SUCCESS ) {
+                                    result = dep_result;
                                 }
                                 CloseServiceHandle( dependency_service );
                             }
-                            dependency += wcslen( dependency ) + 1;
+                            dependency += std::wcslen( dependency ) + 1;
                         }
                     }
                 }
             }
             if ( ControlService( service, SERVICE_CONTROL_STOP, &status ) ) {
-                while ( QueryServiceStatus( service, &status ) ) {
-                    if ( status.dwCurrentState != SERVICE_STOP_PENDING ) {
-                        break;
-                    }
+                bool query_success{ true };
+                while ( query_success && status.dwCurrentState == SERVICE_STOP_PENDING ) {
+                    query_success = QueryServiceStatus( service, &status );
                     std::this_thread::sleep_for( 5ms );
                 }
-                if ( status.dwCurrentState != SERVICE_STOPPED ) {
+                if ( !query_success || status.dwCurrentState != SERVICE_STOPPED ) {
                     result = ERROR_SERVICE_REQUEST_TIMEOUT;
                 }
             } else if ( GetLastError() != ERROR_SERVICE_NOT_ACTIVE ) {
@@ -80,131 +103,171 @@ namespace cpp_utils
             }
             return result;
         }
-        inline auto start_service_and_dependencies( const SC_HANDLE scm, const SC_HANDLE service ) noexcept -> DWORD
+        [[nodiscard]] inline auto start_service_and_dependencies(
+          const SC_HANDLE scm, const SC_HANDLE service, std::pmr::memory_resource* const resource ) noexcept -> DWORD
         {
             DWORD result{ ERROR_SUCCESS };
-            DWORD bytes_needed;
-            if ( QueryServiceConfigW( service, nullptr, 0, &bytes_needed ) || GetLastError() == ERROR_INSUFFICIENT_BUFFER ) {
-                const auto buffer{ std::make_unique< BYTE[] >( bytes_needed ) };
-                const auto config{ std::bit_cast< LPQUERY_SERVICE_CONFIGW >( buffer.get() ) };
+            DWORD bytes_needed{ 0 };
+            if ( !QueryServiceConfigW( service, nullptr, 0, &bytes_needed ) && GetLastError() == ERROR_INSUFFICIENT_BUFFER ) {
+                std::pmr::vector< BYTE > buffer( bytes_needed, resource );
+                auto config{ std::bit_cast< LPQUERY_SERVICE_CONFIGW >( buffer.data() ) };
                 if ( QueryServiceConfigW( service, config, bytes_needed, &bytes_needed ) ) {
-                    if ( config->lpDependencies && *config->lpDependencies ) {
-                        wchar_t* context{ nullptr };
-                        auto dependency{ wcstok_s( config->lpDependencies, L"\0", &context ) };
-                        while ( dependency != nullptr ) {
+                    if ( config->lpDependencies != nullptr && *config->lpDependencies != L'\0' ) {
+                        auto dependency{ config->lpDependencies };
+                        while ( *dependency != L'\0' ) {
                             if ( *dependency != L'@' ) {
                                 const auto dependency_service{
                                   OpenServiceW( scm, dependency, SERVICE_START | SERVICE_QUERY_STATUS ) };
-                                if ( dependency_service ) {
-                                    SERVICE_STATUS status;
+                                if ( dependency_service != nullptr ) {
+                                    SERVICE_STATUS status{};
                                     if ( !QueryServiceStatus( dependency_service, &status )
                                          || ( status.dwCurrentState != SERVICE_RUNNING && status.dwCurrentState != SERVICE_START_PENDING ) )
                                     {
-                                        result = start_service_and_dependencies( scm, dependency_service );
+                                        const auto dep_result{ start_service_and_dependencies( scm, dependency_service, resource ) };
+                                        if ( dep_result != ERROR_SUCCESS && result == ERROR_SUCCESS ) {
+                                            result = dep_result;
+                                        }
                                     }
                                     CloseServiceHandle( dependency_service );
                                 }
                             }
-                            dependency = wcstok_s( nullptr, L"\0", &context );
+                            dependency += std::wcslen( dependency ) + 1;
                         }
                     }
                 }
             }
             if ( result == ERROR_SUCCESS && !StartServiceW( service, 0, nullptr ) ) {
-                const auto err{ GetLastError() };
-                if ( err != ERROR_SERVICE_ALREADY_RUNNING ) {
+                if ( const auto err{ GetLastError() }; err != ERROR_SERVICE_ALREADY_RUNNING ) {
                     result = err;
                 }
             }
             return result;
         }
     }
-    template < UINT Charset >
-    inline auto kill_process_by_name( const char* const process_name ) noexcept
+    [[nodiscard]] inline auto elevate_privilege() noexcept
     {
-        const auto w_name{ details::to_wstring< Charset >( process_name ) };
-        if ( w_name.empty() ) {
-            return static_cast< DWORD >( ERROR_INVALID_PARAMETER );
+        HANDLE token{ nullptr };
+        if ( !OpenProcessToken( GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token ) ) {
+            return false;
         }
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        if ( !LookupPrivilegeValueW( nullptr, L"" SE_DEBUG_NAME, &tp.Privileges[ 0 ].Luid ) ) {
+            CloseHandle( token );
+            return false;
+        }
+        tp.Privileges[ 0 ].Attributes = SE_PRIVILEGE_ENABLED;
+        const auto result{ AdjustTokenPrivileges( token, FALSE, &tp, sizeof( tp ), nullptr, nullptr ) };
+        CloseHandle( token );
+        return result != FALSE && GetLastError() != ERROR_NOT_ALL_ASSIGNED;
+    }
+    [[nodiscard]] inline auto terminate_process_by_handle( const HANDLE handle ) noexcept
+    {
+        return static_cast< LONG >( TerminateProcess( handle, 1 ) );
+    }
+    [[nodiscard]] inline auto terminate_process_by_pid( const DWORD pid ) noexcept
+    {
+        const auto process_handle{ OpenProcess( PROCESS_TERMINATE, FALSE, pid ) };
+        if ( process_handle == nullptr ) {
+            return ERROR_ACCESS_DENIED;
+        }
+        const LONG status{ terminate_process_by_handle( process_handle ) };
+        CloseHandle( process_handle );
+        return status;
+    }
+    [[nodiscard]] inline auto terminate_process_by_name( const std::wstring_view process_name ) noexcept
+    {
         const auto process_snapshot{ CreateToolhelp32Snapshot( TH32CS_SNAPPROCESS, 0 ) };
         if ( process_snapshot == INVALID_HANDLE_VALUE ) {
-            return GetLastError();
+            return ERROR_NOT_FOUND;
         }
         PROCESSENTRY32W process_entry{};
-        process_entry.dwSize = sizeof( process_entry );
-        DWORD result{ ERROR_SUCCESS };
+        process_entry.dwSize = sizeof( PROCESSENTRY32W );
         bool is_found{ false };
+        NTSTATUS status{ ERROR_NOT_FOUND };
         if ( Process32FirstW( process_snapshot, &process_entry ) ) {
             do {
-                if ( _wcsicmp( process_entry.szExeFile, w_name.c_str() ) == 0 ) {
+                if ( _wcsicmp( process_entry.szExeFile, process_name.data() ) == 0 ) {
                     is_found = true;
-                    const auto process_handle{ OpenProcess( PROCESS_TERMINATE, FALSE, process_entry.th32ProcessID ) };
-                    if ( process_handle ) {
-                        if ( !TerminateProcess( process_handle, 1 ) ) {
-                            result = GetLastError();
-                        }
-                        CloseHandle( process_handle );
-                    } else {
-                        result = GetLastError();
+                    if ( terminate_process_by_pid( process_entry.th32ProcessID ) == ERROR_SUCCESS ) {
+                        status = ERROR_SUCCESS;
                     }
                 }
             } while ( Process32NextW( process_snapshot, &process_entry ) );
-        } else {
-            result = GetLastError();
         }
         CloseHandle( process_snapshot );
-        return is_found ? result : ERROR_NOT_FOUND;
+        return is_found ? ( status == ERROR_SUCCESS ? ERROR_SUCCESS : ERROR_ACCESS_DENIED ) : ERROR_NOT_FOUND;
     }
-    template < UINT Charset >
-    inline auto create_registry_key(
-      const HKEY main_key, const char* const sub_key, const char* const value_name, const DWORD type, const BYTE* const data,
-      const DWORD data_size ) noexcept
+    template < typename Range >
+        requires requires( const Range& range ) {
+            { *range.begin() } -> std::convertible_to< std::wstring_view >;
+            range.begin() != range.end();
+            range.empty();
+        }
+    [[nodiscard]] inline auto terminate_process_by_names( const Range& names ) noexcept
     {
-        using namespace std::string_literals;
-        const auto w_sub_key{ details::to_wstring< Charset >( sub_key ) };
-        const auto w_value_name{ value_name ? details::to_wstring< Charset >( value_name ) : L""s };
+        if ( names.empty() ) {
+            return ERROR_SUCCESS;
+        }
+        const auto process_snapshot{ CreateToolhelp32Snapshot( TH32CS_SNAPPROCESS, 0 ) };
+        if ( process_snapshot == INVALID_HANDLE_VALUE ) {
+            return ERROR_NOT_FOUND;
+        }
+        PROCESSENTRY32W process_entry{};
+        process_entry.dwSize = sizeof( PROCESSENTRY32W );
+        NTSTATUS status{ ERROR_NOT_FOUND };
+        if ( Process32FirstW( process_snapshot, &process_entry ) ) {
+            do {
+                for ( const auto& name : names ) {
+                    if ( _wcsicmp( process_entry.szExeFile, name.data() ) == 0 ) {
+                        if ( terminate_process_by_pid( process_entry.th32ProcessID ) == ERROR_SUCCESS ) {
+                            status = ERROR_SUCCESS;
+                        }
+                        break;
+                    }
+                }
+            } while ( Process32NextW( process_snapshot, &process_entry ) );
+        }
+        CloseHandle( process_snapshot );
+        return status == ERROR_SUCCESS ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+    }
+    [[nodiscard]] inline auto create_registry_key(
+      const HKEY main_key, const std::wstring_view sub_key, const std::wstring_view value_name, const DWORD type,
+      const BYTE* const data, const DWORD data_size ) noexcept
+    {
         HKEY key_handle;
         auto result{ RegCreateKeyExW(
-          main_key, w_sub_key.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &key_handle, nullptr ) };
+          main_key, sub_key.data(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &key_handle, nullptr ) };
         if ( result != ERROR_SUCCESS ) {
-            return result;
+            return static_cast< DWORD >( result );
         }
-        result = RegSetValueExW( key_handle, w_value_name.empty() ? nullptr : w_value_name.c_str(), 0, type, data, data_size );
+        result = RegSetValueExW( key_handle, value_name.data(), 0, type, data, data_size );
         RegCloseKey( key_handle );
-        return result;
+        return static_cast< DWORD >( result );
     }
-    template < UINT Charset >
-    inline auto delete_registry_key( const HKEY main_key, const char* const sub_key, const char* const value_name ) noexcept
+    [[nodiscard]] inline auto
+      delete_registry_key( const HKEY main_key, const std::wstring_view sub_key, const std::wstring_view value_name ) noexcept
     {
-        using namespace std::string_literals;
-        const auto w_sub_key{ details::to_wstring< Charset >( sub_key ) };
-        const auto w_value_name{ value_name ? details::to_wstring< Charset >( value_name ) : L""s };
         HKEY key_handle;
-        auto result{ RegOpenKeyExW( main_key, w_sub_key.c_str(), 0, KEY_WRITE, &key_handle ) };
+        auto result{ RegOpenKeyExW( main_key, sub_key.data(), 0, KEY_WRITE, &key_handle ) };
         if ( result != ERROR_SUCCESS ) {
-            return result;
+            return static_cast< DWORD >( result );
         }
-        result = RegDeleteValueW( key_handle, w_value_name.empty() ? nullptr : w_value_name.c_str() );
+        result = RegDeleteValueW( key_handle, value_name.data() );
         RegCloseKey( key_handle );
-        return result;
+        return static_cast< DWORD >( result );
     }
-    template < UINT Charset >
-    inline auto delete_registry_tree( const HKEY main_key, const char* const sub_key ) noexcept
+    [[nodiscard]] inline auto delete_registry_tree( const HKEY main_key, const std::wstring_view sub_key ) noexcept
     {
-        return RegDeleteTreeW( main_key, details::to_wstring< Charset >( sub_key ).c_str() );
+        return static_cast< DWORD >( RegDeleteTreeW( main_key, sub_key.data() ) );
     }
-    template < UINT Charset >
-    inline auto set_service_status( const char* const service_name, const DWORD status_type ) noexcept
+    [[nodiscard]] inline auto set_service_status( const std::wstring_view service_name, const DWORD status_type ) noexcept
     {
-        const auto w_name{ details::to_wstring< Charset >( service_name ) };
-        if ( w_name.empty() ) {
-            return static_cast< DWORD >( ERROR_INVALID_PARAMETER );
-        }
         const auto scm{ OpenSCManagerW( nullptr, nullptr, SC_MANAGER_CONNECT ) };
         if ( scm == nullptr ) {
             return GetLastError();
         }
-        const auto service{ OpenServiceW( scm, w_name.c_str(), SERVICE_CHANGE_CONFIG ) };
+        const auto service{ OpenServiceW( scm, service_name.data(), SERVICE_CHANGE_CONFIG ) };
         DWORD result{ ERROR_SUCCESS };
         if ( service != nullptr ) {
             if ( !ChangeServiceConfigW(
@@ -220,22 +283,18 @@ namespace cpp_utils
         CloseServiceHandle( scm );
         return result;
     }
-    template < UINT Charset >
-    inline auto stop_service_with_dependencies( const char* const service_name ) noexcept
+    [[nodiscard]] inline auto stop_service_with_dependencies(
+      const std::wstring_view service_name, std::pmr::memory_resource* const resource = std::pmr::get_default_resource() ) noexcept
     {
-        const auto w_name{ details::to_wstring< Charset >( service_name ) };
-        if ( w_name.empty() ) {
-            return static_cast< DWORD >( ERROR_INVALID_PARAMETER );
-        }
         const auto scm{ OpenSCManagerW( nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE ) };
         if ( scm == nullptr ) {
             return GetLastError();
         }
         const auto service{
-          OpenServiceW( scm, w_name.c_str(), SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS ) };
+          OpenServiceW( scm, service_name.data(), SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS ) };
         DWORD result{ ERROR_SUCCESS };
-        if ( service ) {
-            result = details::stop_service_and_dependencies( scm, service );
+        if ( service != nullptr ) {
+            result = details::stop_service_and_dependencies( scm, service, resource );
             CloseServiceHandle( service );
         } else {
             result = GetLastError();
@@ -243,21 +302,17 @@ namespace cpp_utils
         CloseServiceHandle( scm );
         return result;
     }
-    template < UINT Charset >
-    inline auto start_service_with_dependencies( const char* const service_name ) noexcept
+    [[nodiscard]] inline auto start_service_with_dependencies(
+      const std::wstring_view service_name, std::pmr::memory_resource* const resource = std::pmr::get_default_resource() ) noexcept
     {
-        const auto w_name{ details::to_wstring< Charset >( service_name ) };
-        if ( w_name.empty() ) {
-            return static_cast< DWORD >( ERROR_INVALID_PARAMETER );
-        }
         const auto scm{ OpenSCManagerW( nullptr, nullptr, SC_MANAGER_CONNECT ) };
         if ( scm == nullptr ) {
             return GetLastError();
         }
-        const auto service{ OpenServiceW( scm, w_name.c_str(), SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG ) };
+        const auto service{ OpenServiceW( scm, service_name.data(), SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG ) };
         DWORD result{ ERROR_SUCCESS };
         if ( service != nullptr ) {
-            result = details::start_service_and_dependencies( scm, service );
+            result = details::start_service_and_dependencies( scm, service, resource );
             CloseServiceHandle( service );
         } else {
             result = GetLastError();
@@ -265,24 +320,7 @@ namespace cpp_utils
         CloseServiceHandle( scm );
         return result;
     }
-    inline auto press_any_key_to_continue( const HANDLE std_input_handle ) noexcept
-    {
-        DWORD mode;
-        GetConsoleMode( std_input_handle, &mode );
-        SetConsoleMode( std_input_handle, ENABLE_EXTENDED_FLAGS | ( mode & ~ENABLE_QUICK_EDIT_MODE ) );
-        FlushConsoleInputBuffer( std_input_handle );
-        INPUT_RECORD record;
-        DWORD events;
-        do {
-            ReadConsoleInputW( std_input_handle, &record, 1, &events );
-        } while ( record.EventType != KEY_EVENT || !record.Event.KeyEvent.bKeyDown );
-        SetConsoleMode( std_input_handle, mode );
-    }
-    inline auto press_any_key_to_continue() noexcept
-    {
-        press_any_key_to_continue( GetStdHandle( STD_INPUT_HANDLE ) );
-    }
-    inline auto is_run_as_admin() noexcept
+    [[nodiscard]] inline auto is_run_as_admin() noexcept
     {
         BOOL is_admin;
         PSID admins_group;
@@ -296,258 +334,230 @@ namespace cpp_utils
         }
         return static_cast< bool >( is_admin );
     }
-    [[noreturn]] inline auto relaunch( const int exit_code ) noexcept
+    inline auto clone_self() noexcept
     {
         std::array< wchar_t, MAX_PATH > file_path;
         GetModuleFileNameW( nullptr, file_path.data(), MAX_PATH );
         ShellExecuteW( nullptr, L"open", file_path.data(), nullptr, nullptr, SW_SHOWNORMAL );
-        std::exit( exit_code );
     }
-    [[noreturn]] inline auto relaunch_as_admin( const int exit_code ) noexcept
+    inline auto clone_self_as_admin() noexcept
     {
         std::array< wchar_t, MAX_PATH > file_path;
         GetModuleFileNameW( nullptr, file_path.data(), MAX_PATH );
         ShellExecuteW( nullptr, L"runas", file_path.data(), nullptr, nullptr, SW_SHOWNORMAL );
-        std::exit( exit_code );
     }
-    inline auto get_current_console_std_handle( const DWORD std_handle_flag ) noexcept
+    namespace details
     {
-        return GetStdHandle( std_handle_flag );
+        class basic_window
+        {
+          public:
+            HWND window_handle;
+            [[nodiscard]] auto get_state() noexcept
+            {
+                WINDOWPLACEMENT wp;
+                wp.length = sizeof( WINDOWPLACEMENT );
+                GetWindowPlacement( window_handle, &wp );
+                return wp.showCmd;
+            }
+            auto&& set_state( this auto&& self, const UINT state ) noexcept
+            {
+                ShowWindow( self.window_handle, state );
+                return self;
+            }
+            auto&& force_show( this auto&& self ) noexcept
+            {
+                const auto thread_id{ GetCurrentThreadId() };
+                const auto window_thread_process_id{ GetWindowThreadProcessId( self.window_handle, nullptr ) };
+                AttachThreadInput( thread_id, window_thread_process_id, TRUE );
+                SetForegroundWindow( self.window_handle );
+                SetWindowPos( self.window_handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
+                AttachThreadInput( thread_id, window_thread_process_id, FALSE );
+                return self;
+            }
+            template < typename ChronoRep, typename ChronoPeriod >
+            [[noreturn]] auto
+              force_show_forever( this auto&& self, const std::chrono::duration< ChronoRep, ChronoPeriod > sleep_time ) noexcept
+            {
+                const auto thread_id{ GetCurrentThreadId() };
+                const auto window_thread_process_id{ GetWindowThreadProcessId( self.window_handle, nullptr ) };
+                while ( true ) {
+                    AttachThreadInput( thread_id, window_thread_process_id, TRUE );
+                    SetForegroundWindow( self.window_handle );
+                    SetWindowPos( self.window_handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
+                    AttachThreadInput( thread_id, window_thread_process_id, FALSE );
+                    std::this_thread::sleep_for( sleep_time );
+                }
+            }
+            template < typename ChronoRep, typename ChronoPeriod, std::invocable F >
+            auto&& force_show_until(
+              this auto&& self, const std::chrono::duration< ChronoRep, ChronoPeriod > sleep_time, F&& condition_checker ) noexcept
+            {
+                const auto thread_id{ GetCurrentThreadId() };
+                const auto window_thread_process_id{ GetWindowThreadProcessId( self.window_handle, nullptr ) };
+                while ( !std::forward< F >( condition_checker )() ) {
+                    AttachThreadInput( thread_id, window_thread_process_id, TRUE );
+                    SetForegroundWindow( self.window_handle );
+                    SetWindowPos( self.window_handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
+                    AttachThreadInput( thread_id, window_thread_process_id, FALSE );
+                    std::this_thread::sleep_for( sleep_time );
+                }
+                return self;
+            }
+            auto&& cancel_force_show( this auto&& self ) noexcept
+            {
+                SetWindowPos( self.window_handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
+                return self;
+            }
+            auto&& fix_size( this auto&& self, const bool is_enable ) noexcept
+            {
+                SetWindowLongPtrW(
+                  self.window_handle, GWL_STYLE,
+                  is_enable
+                    ? GetWindowLongPtrW( self.window_handle, GWL_STYLE ) & ~WS_SIZEBOX
+                    : GetWindowLongPtrW( self.window_handle, GWL_STYLE ) | WS_SIZEBOX );
+                return self;
+            }
+            auto&& enable_context_menu( this auto&& self, const bool is_enable ) noexcept
+            {
+                SetWindowLongPtrW(
+                  self.window_handle, GWL_STYLE,
+                  is_enable
+                    ? GetWindowLongPtrW( self.window_handle, GWL_STYLE ) | WS_SYSMENU
+                    : GetWindowLongPtrW( self.window_handle, GWL_STYLE ) & ~WS_SYSMENU );
+                return self;
+            }
+            auto&& enable_window_minimize_ctrl( this auto&& self, const bool is_enable ) noexcept
+            {
+                SetWindowLongPtrW(
+                  self.window_handle, GWL_STYLE,
+                  is_enable
+                    ? GetWindowLongPtrW( self.window_handle, GWL_STYLE ) | WS_MINIMIZEBOX
+                    : GetWindowLongPtrW( self.window_handle, GWL_STYLE ) & ~WS_MINIMIZEBOX );
+                return self;
+            }
+            auto&& enable_window_maximize_ctrl( this auto&& self, const bool is_enable ) noexcept
+            {
+                SetWindowLongPtrW(
+                  self.window_handle, GWL_STYLE,
+                  is_enable
+                    ? GetWindowLongPtrW( self.window_handle, GWL_STYLE ) | WS_MAXIMIZEBOX
+                    : GetWindowLongPtrW( self.window_handle, GWL_STYLE ) & ~WS_MAXIMIZEBOX );
+                return self;
+            }
+            auto&& enable_window_close_ctrl( this auto&& self, const bool is_enable ) noexcept
+            {
+                EnableMenuItem(
+                  GetSystemMenu( self.window_handle, FALSE ), SC_CLOSE,
+                  is_enable ? MF_BYCOMMAND | MF_ENABLED : MF_BYCOMMAND | MF_DISABLED | MF_GRAYED );
+                return self;
+            }
+        };
     }
-    inline auto get_current_window_handle() noexcept
+    class window final : public details::basic_window
     {
-        auto window_handle{ GetConsoleWindow() };
-        if ( window_handle == nullptr ) [[unlikely]] {
-            window_handle = GetForegroundWindow();
+        auto operator=( const window& ) noexcept -> window& = default;
+        window() noexcept
+          : details::basic_window{ .window_handle{ GetForegroundWindow() } }
+        { }
+        window( const window& ) noexcept = default;
+        ~window() noexcept               = default;
+    };
+    class console final : public details::basic_window
+    {
+      public:
+        HANDLE std_input_handle;
+        HANDLE std_output_handle;
+        HANDLE std_error_handle;
+        auto&& press_any_key_to_continue( this auto&& self ) noexcept
+        {
+            DWORD mode;
+            GetConsoleMode( self.std_input_handle, &mode );
+            SetConsoleMode( self.std_input_handle, ENABLE_EXTENDED_FLAGS | ( mode & ~ENABLE_QUICK_EDIT_MODE ) );
+            FlushConsoleInputBuffer( self.std_input_handle );
+            INPUT_RECORD record;
+            DWORD events;
+            do {
+                ReadConsoleInputW( self.std_input_handle, &record, 1, &events );
+            } while ( record.EventType != KEY_EVENT || !record.Event.KeyEvent.bKeyDown );
+            SetConsoleMode( self.std_input_handle, mode );
+            return self;
         }
-        if ( window_handle == nullptr ) [[unlikely]] {
-            window_handle = GetActiveWindow();
+        auto&& ignore_exit_signal( this auto&& self, const bool is_ignore ) noexcept
+        {
+            SetConsoleCtrlHandler( nullptr, static_cast< WINBOOL >( is_ignore ) );
+            return self;
         }
-        return window_handle;
-    }
-    inline auto get_window_state( const HWND window_handle ) noexcept
-    {
-        WINDOWPLACEMENT wp;
-        wp.length = sizeof( WINDOWPLACEMENT );
-        GetWindowPlacement( window_handle, &wp );
-        return wp.showCmd;
-    }
-    inline auto get_current_window_state() noexcept
-    {
-        return get_window_state( get_current_window_handle() );
-    }
-    inline auto set_window_state( const HWND window_handle, const UINT state ) noexcept
-    {
-        ShowWindow( window_handle, state );
-    }
-    inline auto set_current_window_state( const UINT state ) noexcept
-    {
-        set_window_state( get_current_window_handle(), state );
-    }
-    inline auto force_show_window( const HWND window_handle, const DWORD thread_id, const DWORD window_thread_process_id ) noexcept
-    {
-        AttachThreadInput( thread_id, window_thread_process_id, TRUE );
-        SetForegroundWindow( window_handle );
-        SetWindowPos( window_handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
-        AttachThreadInput( thread_id, window_thread_process_id, FALSE );
-    }
-    template < typename ChronoRep, typename ChronoPeriod >
-    inline auto force_show_window_forever(
-      const HWND window_handle, const DWORD thread_id, const DWORD window_thread_process_id,
-      const std::chrono::duration< ChronoRep, ChronoPeriod > sleep_time )
-    {
-        while ( true ) {
-            AttachThreadInput( thread_id, window_thread_process_id, TRUE );
-            SetForegroundWindow( window_handle );
-            SetWindowPos( window_handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
-            AttachThreadInput( thread_id, window_thread_process_id, FALSE );
-            std::this_thread::sleep_for( sleep_time );
+        auto&& enable_virtual_terminal_processing( this auto&& self, const bool is_enable ) noexcept
+        {
+            DWORD mode;
+            GetConsoleMode( self.std_output_handle, &mode );
+            is_enable ? mode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING : mode &= ~ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            SetConsoleMode( self.std_output_handle, mode );
+            return self;
         }
-    }
-    template < typename ChronoRep, typename ChronoPeriod, typename F >
-        requires std::invocable< F >
-    inline auto force_show_window_until_not(
-      const HWND window_handle, const DWORD thread_id, const DWORD window_thread_process_id,
-      const std::chrono::duration< ChronoRep, ChronoPeriod > sleep_time, F&& condition_checker )
-    {
-        while ( condition_checker() ) {
-            AttachThreadInput( thread_id, window_thread_process_id, TRUE );
-            SetForegroundWindow( window_handle );
-            SetWindowPos( window_handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
-            AttachThreadInput( thread_id, window_thread_process_id, FALSE );
-            std::this_thread::sleep_for( sleep_time );
+        auto&& clear( this auto&& self, std::pmr::memory_resource* const resource = std::pmr::get_default_resource() )
+        {
+            CONSOLE_SCREEN_BUFFER_INFO info;
+            GetConsoleScreenBufferInfo( self.std_output_handle, &info );
+            constexpr COORD top_left{ 0, 0 };
+            const auto area{ info.dwSize.X * info.dwSize.Y };
+            DWORD written;
+            SetConsoleCursorPosition( self.std_output_handle, top_left );
+            std::print( "{}", std::pmr::string{ static_cast< std::size_t >( area ), ' ', resource } );
+            FillConsoleOutputAttribute( self.std_output_handle, info.wAttributes, area, top_left, &written );
+            SetConsoleCursorPosition( self.std_output_handle, top_left );
+            return self;
         }
-    }
-    inline auto force_show_current_window() noexcept
-    {
-        auto window_handle{ get_current_window_handle() };
-        force_show_window( window_handle, GetCurrentThreadId(), GetWindowThreadProcessId( window_handle, nullptr ) );
-    }
-    template < typename ChronoRep, typename ChronoPeriod >
-    inline auto force_show_current_window_forever( const std::chrono::duration< ChronoRep, ChronoPeriod > sleep_time )
-    {
-        const auto window_handle{ get_current_window_handle() };
-        force_show_window_forever(
-          window_handle, GetCurrentThreadId(), GetWindowThreadProcessId( window_handle, nullptr ), sleep_time );
-    }
-    template < typename ChronoRep, typename ChronoPeriod, typename F >
-        requires std::invocable< F >
-    inline auto
-      force_show_current_window_until_not( const std::chrono::duration< ChronoRep, ChronoPeriod > sleep_time, F&& condition_checker )
-    {
-        const auto window_handle{ get_current_window_handle() };
-        force_show_window_until_not(
-          window_handle, GetCurrentThreadId(), GetWindowThreadProcessId( window_handle, nullptr ), sleep_time,
-          std::forward< F >( condition_checker ) );
-    }
-    inline auto cancel_force_show_window( const HWND window_handle ) noexcept
-    {
-        SetWindowPos( window_handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
-    }
-    inline auto cancel_force_show_current_window() noexcept
-    {
-        cancel_force_show_window( get_current_window_handle() );
-    }
-    inline auto ignore_current_console_exit_signal( const bool is_ignore ) noexcept
-    {
-        SetConsoleCtrlHandler( nullptr, static_cast< WINBOOL >( is_ignore ) );
-    }
-    inline auto enable_virtual_terminal_processing( const HANDLE std_output_handle, const bool is_enable ) noexcept
-    {
-        DWORD mode;
-        GetConsoleMode( std_output_handle, &mode );
-        is_enable ? mode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING : mode &= ~ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-        SetConsoleMode( std_output_handle, mode );
-    }
-    inline auto enable_current_virtual_terminal_processing( const bool is_enable ) noexcept
-    {
-        enable_virtual_terminal_processing( GetStdHandle( STD_OUTPUT_HANDLE ), is_enable );
-    }
-    inline auto clear_console_traditional( const HANDLE std_output_handle )
-    {
-        CONSOLE_SCREEN_BUFFER_INFO console_data;
-        GetConsoleScreenBufferInfo( std_output_handle, &console_data );
-        const auto [ x, y ]{ console_data.dwSize };
-        SetConsoleCursorPosition( std_output_handle, { 0, 0 } );
-        std::print( "{}", std::string( std::mul_sat< unsigned >( x, y ), ' ' ) );
-        SetConsoleCursorPosition( std_output_handle, { 0, 0 } );
-    }
-    inline auto clear_current_console_traditional()
-    {
-        clear_console_traditional( GetStdHandle( STD_OUTPUT_HANDLE ) );
-    }
-    inline auto clear_console_fast( const HANDLE std_output_handle ) noexcept
-    {
-        enable_virtual_terminal_processing( std_output_handle, true );
-        std::print( "\x1b[2J\x1b[1;1H" );
-    }
-    inline auto clear_current_console_fast() noexcept
-    {
-        clear_console_fast( GetStdHandle( STD_OUTPUT_HANDLE ) );
-    }
-    inline auto clear_console_full( const HANDLE std_output_handle ) noexcept
-    {
-        clear_console_fast( std_output_handle );
-        clear_console_traditional( std_output_handle );
-    }
-    inline auto clear_current_console_full() noexcept
-    {
-        clear_console_full( GetStdHandle( STD_OUTPUT_HANDLE ) );
-    }
-    inline auto set_current_console_title( const char* const title ) noexcept
-    {
-        SetConsoleTitleA( title );
-    }
-    inline auto set_current_console_title( const wchar_t* const title ) noexcept
-    {
-        SetConsoleTitleW( title );
-    }
-    inline auto set_current_console_charset( const UINT charset_id ) noexcept
-    {
-        SetConsoleOutputCP( charset_id );
-        SetConsoleCP( charset_id );
-    }
-    inline auto
-      set_console_size( const HWND window_handle, const HANDLE std_output_handle, const SHORT width, const SHORT height ) noexcept
-    {
-        SMALL_RECT wrt{ 0, 0, static_cast< SHORT >( width - 1 ), static_cast< SHORT >( height - 1 ) };
-        set_window_state( window_handle, SW_SHOWNORMAL );
-        SetConsoleScreenBufferSize( std_output_handle, { width, height } );
-        SetConsoleWindowInfo( std_output_handle, TRUE, &wrt );
-        SetConsoleScreenBufferSize( std_output_handle, { width, height } );
-        SetConsoleWindowInfo( std_output_handle, TRUE, &wrt );
-        clear_console_full( std_output_handle );
-    }
-    inline auto set_current_console_size( const SHORT width, const SHORT height ) noexcept
-    {
-        set_console_size( GetConsoleWindow(), GetStdHandle( STD_OUTPUT_HANDLE ), width, height );
-    }
-    inline auto set_window_translucency( const HWND window_handle, const BYTE value ) noexcept
-    {
-        SetLayeredWindowAttributes( window_handle, RGB( 0, 0, 0 ), value, LWA_ALPHA );
-    }
-    inline auto set_current_window_translucency( const BYTE value ) noexcept
-    {
-        set_window_translucency( get_current_window_handle(), value );
-    }
-    inline auto fix_window_size( const HWND window_handle, const bool is_enable ) noexcept
-    {
-        SetWindowLongPtrW(
-          window_handle, GWL_STYLE,
-          is_enable
-            ? GetWindowLongPtrW( window_handle, GWL_STYLE ) & ~WS_SIZEBOX
-            : GetWindowLongPtrW( window_handle, GWL_STYLE ) | WS_SIZEBOX );
-    }
-    inline auto fix_current_window_size( const bool is_enable ) noexcept
-    {
-        fix_window_size( get_current_window_handle(), is_enable );
-    }
-    inline auto enable_window_menu( const HWND window_handle, const bool is_enable ) noexcept
-    {
-        SetWindowLongPtrW(
-          window_handle, GWL_STYLE,
-          is_enable
-            ? GetWindowLongPtrW( window_handle, GWL_STYLE ) | WS_SYSMENU
-            : GetWindowLongPtrW( window_handle, GWL_STYLE ) & ~WS_SYSMENU );
-    }
-    inline auto enable_current_window_menu( const bool is_enable ) noexcept
-    {
-        enable_window_menu( get_current_window_handle(), is_enable );
-    }
-    inline auto enable_window_minimize_ctrl( const HWND window_handle, const bool is_enable ) noexcept
-    {
-        SetWindowLongPtrW(
-          window_handle, GWL_STYLE,
-          is_enable
-            ? GetWindowLongPtrW( window_handle, GWL_STYLE ) | WS_MINIMIZEBOX
-            : GetWindowLongPtrW( window_handle, GWL_STYLE ) & ~WS_MINIMIZEBOX );
-    }
-    inline auto enable_current_window_minimize_ctrl( const bool is_enable ) noexcept
-    {
-        enable_window_minimize_ctrl( get_current_window_handle(), is_enable );
-    }
-    inline auto enable_window_maximize_ctrl( const HWND window_handle, const bool is_enable ) noexcept
-    {
-        SetWindowLongPtrW(
-          window_handle, GWL_STYLE,
-          is_enable
-            ? GetWindowLongPtrW( window_handle, GWL_STYLE ) | WS_MAXIMIZEBOX
-            : GetWindowLongPtrW( window_handle, GWL_STYLE ) & ~WS_MAXIMIZEBOX );
-    }
-    inline auto enable_current_window_maximize_ctrl( const bool is_enable ) noexcept
-    {
-        enable_window_maximize_ctrl( get_current_window_handle(), is_enable );
-    }
-    inline auto enable_window_close_ctrl( const HWND window_handle, const bool is_enable ) noexcept
-    {
-        EnableMenuItem(
-          GetSystemMenu( window_handle, FALSE ), SC_CLOSE,
-          is_enable ? MF_BYCOMMAND | MF_ENABLED : MF_BYCOMMAND | MF_DISABLED | MF_GRAYED );
-    }
-    inline auto enable_current_window_close_ctrl( const bool is_enable ) noexcept
-    {
-        enable_window_close_ctrl( get_current_window_handle(), is_enable );
-    }
+        [[nodiscard]] auto get_size() const noexcept
+        {
+            CONSOLE_SCREEN_BUFFER_INFO info;
+            GetConsoleScreenBufferInfo( std_output_handle, &info );
+            return info.dwSize;
+        }
+        auto&& set_size(
+          this auto&& self, const SHORT width, const SHORT height,
+          std::pmr::memory_resource* const resource = std::pmr::get_default_resource() )
+        {
+            SMALL_RECT wrt{ 0, 0, static_cast< SHORT >( width - 1 ), static_cast< SHORT >( height - 1 ) };
+            ShowWindow( self.window_handle, SW_SHOWNORMAL );
+            SetConsoleScreenBufferSize( self.std_output_handle, { width, height } );
+            SetConsoleWindowInfo( self.std_output_handle, TRUE, &wrt );
+            SetConsoleScreenBufferSize( self.std_output_handle, { width, height } );
+            SetConsoleWindowInfo( self.std_output_handle, TRUE, &wrt );
+            self.clear( resource );
+            return self;
+        }
+        auto&& set_title( this auto&& self, const char* const title ) noexcept
+        {
+            SetConsoleTitleA( title );
+            return self;
+        }
+        auto&& set_title( this auto&& self, const wchar_t* const title ) noexcept
+        {
+            SetConsoleTitleW( title );
+            return self;
+        }
+        auto&& set_charset( this auto&& self, const UINT charset_id ) noexcept
+        {
+            SetConsoleOutputCP( charset_id );
+            SetConsoleCP( charset_id );
+            return self;
+        }
+        auto&& set_translucency( this auto&& self, const BYTE value ) noexcept
+        {
+            SetLayeredWindowAttributes( self.window_handle, RGB( 0, 0, 0 ), value, LWA_ALPHA );
+            return self;
+        }
+        auto operator=( const console& ) noexcept -> console& = default;
+        console() noexcept
+          : details::basic_window{ .window_handle{ GetConsoleWindow() } }
+          , std_input_handle{ GetStdHandle( STD_INPUT_HANDLE ) }
+          , std_output_handle{ GetStdHandle( STD_OUTPUT_HANDLE ) }
+          , std_error_handle{ GetStdHandle( STD_ERROR_HANDLE ) }
+        { }
+        console( const console& ) noexcept = default;
+        ~console() noexcept                = default;
+    };
 #else
 # error "must be compiled on the windows os"
 #endif

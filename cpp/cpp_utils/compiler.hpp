@@ -3,18 +3,24 @@
 namespace cpp_utils
 {
 #ifndef NDEBUG
-    constexpr auto is_debugging_build{ true };
+    inline constexpr auto is_debugging_build{ true };
+# define CPP_UTILS_MACRO_IS_DEBUGGING_BUILD true
 #else
-    constexpr auto is_debugging_build{ false };
+    inline constexpr auto is_debugging_build{ false };
+# define CPP_UTILS_MACRO_IS_DEBUGGING_BUILD false
 #endif
 #if defined( __GXX_RTTI ) || ( defined( _CPPRTTI ) && _CPPRTTI )
-    constexpr auto has_rtti{ true };
+    inline constexpr auto has_rtti{ true };
+# define CPP_UTILS_MACRO_HAS_RTTI true
 #else
-    constexpr auto has_rtti{ false };
+    inline constexpr auto has_rtti{ false };
+# define CPP_UTILS_MACRO_HAS_RTTI false
 #endif
 #if ( defined( __EXCEPTIONS ) && __EXCEPTIONS ) || ( defined( _CPPUNWIND ) && _CPPUNWIND )
-    constexpr auto has_exceptions{ true };
+    inline constexpr auto has_exceptions{ true };
+# define CPP_UTILS_MACRO_HAS_EXCEPTIONS true
 #else
-    constexpr auto has_exceptions{ false };
+    inline constexpr auto has_exceptions{ false };
+# define CPP_UTILS_MACRO_HAS_EXCEPTIONS false
 #endif
 }

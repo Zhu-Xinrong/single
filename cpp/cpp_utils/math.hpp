@@ -5,7 +5,7 @@
 namespace cpp_utils
 {
     template < std::integral T >
-    inline constexpr auto is_prime_number( const T n ) noexcept
+    [[nodiscard]] inline constexpr auto is_prime_number( const T n ) noexcept
     {
         if ( n == 2 ) {
             return true;
@@ -21,10 +21,10 @@ namespace cpp_utils
         return true;
     }
     template < std::integral T >
-    inline constexpr auto count_digits( const T n ) noexcept
+    [[nodiscard]] inline constexpr auto count_digits( const T n ) noexcept
     {
         using result_t = unsigned short;
-        T abs_n{ n < 0 ? -n : n };
+        auto abs_n{ std::abs( n ) };
         if ( abs_n == 0 ) {
             return static_cast< result_t >( 1 );
         }
@@ -36,32 +36,32 @@ namespace cpp_utils
         return count;
     }
     template < typename T >
-    concept number = std::integral< T > || std::floating_point< T > || std::same_as< T, std::decay< T > >;
+    concept number = std::integral< T > || std::floating_point< T > || std::same_as< T, std::decay_t< T > >;
     template < number T >
     class sat_num final
     {
       private:
         T data_;
       public:
-        constexpr auto base() const noexcept
+        [[nodiscard]] constexpr auto data() const noexcept
         {
             return data_;
         }
-        constexpr operator T() const noexcept
+        [[nodiscard]] constexpr operator T() const noexcept
         {
             return data_;
         }
         template < number U >
-        constexpr auto operator<=>( const sat_num< U >& src ) const noexcept
+        [[nodiscard]] constexpr auto operator<=>( const sat_num< U >& src ) const noexcept
         {
             if constexpr ( std::is_floating_point_v< U > ) {
-                return data_ <=> static_cast< T >( src.base() );
+                return data_ <=> static_cast< T >( src.data() );
             } else {
-                return data_ <=> std::saturate_cast< T >( src.base() );
+                return data_ <=> std::saturate_cast< T >( src.data() );
             }
         }
         template < number U >
-        constexpr auto operator<=>( const U n ) const noexcept
+        [[nodiscard]] constexpr auto operator<=>( const U n ) const noexcept
         {
             if constexpr ( std::is_floating_point_v< U > ) {
                 return data_ <=> static_cast< T >( n );
@@ -70,99 +70,99 @@ namespace cpp_utils
             }
         }
         template < number U >
-        constexpr auto operator+( const sat_num< U > src ) const noexcept
+        [[nodiscard]] constexpr auto operator+( const sat_num< U > src ) const noexcept
         {
-            return sat_num< T >{ std::add_sat< T >( data_, src.base() ) };
+            return sat_num< T >{ std::add_sat< T >( data_, src.data() ) };
         }
         template < number U >
-        constexpr auto operator-( const sat_num< U > src ) const noexcept
+        [[nodiscard]] constexpr auto operator-( const sat_num< U > src ) const noexcept
         {
-            return sat_num< T >{ std::sub_sat< T >( data_, src.base() ) };
+            return sat_num< T >{ std::sub_sat< T >( data_, src.data() ) };
         }
         template < number U >
-        constexpr auto operator*( const sat_num< U > src ) const noexcept
+        [[nodiscard]] constexpr auto operator*( const sat_num< U > src ) const noexcept
         {
-            return sat_num< T >{ std::mul_sat< T >( data_, src.base() ) };
+            return sat_num< T >{ std::mul_sat< T >( data_, src.data() ) };
         }
         template < number U >
-        constexpr auto operator/( const sat_num< U > src ) const noexcept
+        [[nodiscard]] constexpr auto operator/( const sat_num< U > src ) const noexcept
         {
-            return sat_num< T >{ std::div_sat< T >( data_, src.base() ) };
+            return sat_num< T >{ std::div_sat< T >( data_, src.data() ) };
         }
         template < number U >
-        constexpr auto& operator+=( const sat_num< U > src ) noexcept
+        [[nodiscard]] constexpr auto& operator+=( const sat_num< U > src ) noexcept
         {
-            data_ = std::add_sat< T >( data_, src.base() );
+            data_ = std::add_sat< T >( data_, src.data() );
             return *this;
         }
         template < number U >
-        constexpr auto& operator-=( const sat_num< U > src ) noexcept
+        [[nodiscard]] constexpr auto& operator-=( const sat_num< U > src ) noexcept
         {
-            data_ = std::sub_sat< T >( data_, src.base() );
+            data_ = std::sub_sat< T >( data_, src.data() );
             return *this;
         }
         template < number U >
-        constexpr auto& operator*=( const sat_num< U > src ) noexcept
+        [[nodiscard]] constexpr auto& operator*=( const sat_num< U > src ) noexcept
         {
-            data_ = std::mul_sat< T >( data_, src.base() );
+            data_ = std::mul_sat< T >( data_, src.data() );
             return *this;
         }
         template < number U >
-        constexpr auto& operator/=( const sat_num< U > src ) noexcept
+        [[nodiscard]] constexpr auto& operator/=( const sat_num< U > src ) noexcept
         {
-            data_ = std::div_sat< T >( data_, src.base() );
+            data_ = std::div_sat< T >( data_, src.data() );
             return *this;
         }
         template < number U >
-        constexpr auto operator+( const U n ) const noexcept
+        [[nodiscard]] constexpr auto operator+( const U n ) const noexcept
         {
             return sat_num< T >{ std::add_sat< T >( data_, n ) };
         }
         template < number U >
-        constexpr auto operator-( const U n ) const noexcept
+        [[nodiscard]] constexpr auto operator-( const U n ) const noexcept
         {
             return sat_num< T >{ std::sub_sat< T >( data_, n ) };
         }
         template < number U >
-        constexpr auto operator*( const U n ) const noexcept
+        [[nodiscard]] constexpr auto operator*( const U n ) const noexcept
         {
             return sat_num< T >{ std::mul_sat< T >( data_, n ) };
         }
         template < number U >
-        constexpr auto operator/( const U n ) const noexcept
+        [[nodiscard]] constexpr auto operator/( const U n ) const noexcept
         {
             return sat_num< T >{ std::div_sat< T >( data_, n ) };
         }
         template < number U >
-        constexpr auto& operator+=( const U n ) noexcept
+        [[nodiscard]] constexpr auto& operator+=( const U n ) noexcept
         {
             data_ = std::add_sat< T >( data_, n );
             return *this;
         }
         template < number U >
-        constexpr auto& operator-=( const U n ) noexcept
+        [[nodiscard]] constexpr auto& operator-=( const U n ) noexcept
         {
             data_ = std::sub_sat< T >( data_, n );
             return *this;
         }
         template < number U >
-        constexpr auto& operator*=( const U n ) noexcept
+        [[nodiscard]] constexpr auto& operator*=( const U n ) noexcept
         {
             data_ = std::mul_sat< T >( data_, n );
             return *this;
         }
         template < number U >
-        constexpr auto& operator/=( const U n ) noexcept
+        [[nodiscard]] constexpr auto& operator/=( const U n ) noexcept
         {
             data_ = std::div_sat< T >( data_, n );
             return *this;
         }
-        constexpr auto& operator=( const sat_num< T >& src ) noexcept
+        [[nodiscard]] constexpr auto& operator=( const sat_num< T >& src ) noexcept
         {
             data_ = src.data_;
             return *this;
         }
-        constexpr auto& operator=( sat_num< T >&& src ) noexcept
+        [[nodiscard]] constexpr auto& operator=( sat_num< T >&& src ) noexcept
         {
             data_     = src.data_;
             src.data_ = {};
@@ -179,7 +179,7 @@ namespace cpp_utils
         {
             src.data_ = {};
         }
-        ~sat_num() = default;
+        ~sat_num() noexcept = default;
     };
     template < typename T >
         requires std::integral< T > || std::floating_point< T >

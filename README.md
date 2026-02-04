@@ -15,10 +15,10 @@
 | 密码生成器 (命令行) |    [cpp/password_generator.cpp](cpp/password_generator.cpp)    |   C++    | ✅ 正常维护 | [MaxLHy0424 (Mingxu Ye)](https://github.com/MaxLHy0424 ) |
 
 > [!NOTE]
-> 对于 [cpp](cpp) 下的任意 `.cpp` 文件, 推荐使用以下编译命令:
+> 对于 [cpp](cpp) 下的任意 `.cpp` 文件, 推荐使用以下编译命令 (需要安装 `g++` 和 `lld`):
 > 
 > ```bash
-> g++ cpp/文件名 -Wall -Wextra -Weffc++ -Wpedantic -O3 -s -static -flto=auto -fno-rtti -fno-exceptions -ffunction-sections -fdata-sections "-Wl,--gc-sections" -std=gnu++26 -fexec-charset=gbk
+> g++ cpp/文件名 -DNDEBUG -static -pipe -finput-charset=utf-8 -fexec-charset=gbk -std=gnu++26 -W{all,extra,effc++,pedantic,cast-align,logical-op,redundant-decls,shadow,strict-null-sentinel} -D{ANSI,_ANSI} -I./include   -Ofast -flto=auto -fno-use-linker-plugin -fwhole-program -s -fvisibility=hidden -fvisibility-inlines-hidden -fno-rtti -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-common -ffunction-sections -fdata-sections -fno-semantic-interposition -fdevirtualize-at-ltrans -fdevirtualize-speculatively -fipa-pta -fipa-ra -fipa-icf -fomit-frame-pointer -fno-plt -march=x86-64 -mtune=generic -msse3 -mfpmath=sse -fuse-ld=lld -Wl,-O3,--lto-O3,--lto-CGO3,--gc-sections,--strip-all,--as-needed,--no-insert-timestamp,--no-seh,--disable-runtime-pseudo-reloc,--disable-auto-import,--dynamicbase,--nxcompat,--high-entropy-va,--tsaware,--icf=all -o output.exe
 > ```
 
 # 该库的其他贡献者
@@ -29,6 +29,6 @@
 
 <div align="center">
 
-更新于 2025-08-15T04:50:00Z
+更新于 2026-01-01T003:07:00Z
 
 </div>
