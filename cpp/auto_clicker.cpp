@@ -123,7 +123,7 @@ auto quit() noexcept
 }
 auto relaunch_as_admin() noexcept
 {
-    cpp_utils::relaunch_as_admin( EXIT_SUCCESS );
+    cpp_utils::clone_self();
     return func_exit;
 }
 auto main() -> int

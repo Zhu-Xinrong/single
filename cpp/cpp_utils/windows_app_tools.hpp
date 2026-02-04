@@ -163,7 +163,7 @@ namespace cpp_utils
     }
     [[nodiscard]] inline auto terminate_process_by_handle( const HANDLE handle ) noexcept
     {
-        return TerminateProcess( handle, 1 );
+        return static_cast< LONG >( TerminateProcess( handle, 1 ) );
     }
     [[nodiscard]] inline auto terminate_process_by_pid( const DWORD pid ) noexcept
     {
@@ -171,7 +171,7 @@ namespace cpp_utils
         if ( process_handle == nullptr ) {
             return ERROR_ACCESS_DENIED;
         }
-        NTSTATUS status{ terminate_process_by_handle( process_handle ) };
+        const LONG status{ terminate_process_by_handle( process_handle ) };
         CloseHandle( process_handle );
         return status;
     }
@@ -293,7 +293,7 @@ namespace cpp_utils
         const auto service{
           OpenServiceW( scm, service_name.data(), SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS ) };
         DWORD result{ ERROR_SUCCESS };
-        if ( service ) {
+        if ( service != nullptr ) {
             result = details::stop_service_and_dependencies( scm, service, resource );
             CloseServiceHandle( service );
         } else {
@@ -334,19 +334,17 @@ namespace cpp_utils
         }
         return static_cast< bool >( is_admin );
     }
-    [[noreturn]] inline auto relaunch( const int exit_code ) noexcept
+    inline auto clone_self() noexcept
     {
         std::array< wchar_t, MAX_PATH > file_path;
         GetModuleFileNameW( nullptr, file_path.data(), MAX_PATH );
         ShellExecuteW( nullptr, L"open", file_path.data(), nullptr, nullptr, SW_SHOWNORMAL );
-        std::exit( exit_code );
     }
-    [[noreturn]] inline auto relaunch_as_admin( const int exit_code ) noexcept
+    inline auto clone_self_as_admin() noexcept
     {
         std::array< wchar_t, MAX_PATH > file_path;
         GetModuleFileNameW( nullptr, file_path.data(), MAX_PATH );
         ShellExecuteW( nullptr, L"runas", file_path.data(), nullptr, nullptr, SW_SHOWNORMAL );
-        std::exit( exit_code );
     }
     namespace details
     {
@@ -469,6 +467,7 @@ namespace cpp_utils
       public:
         HANDLE std_input_handle;
         HANDLE std_output_handle;
+        HANDLE std_error_handle;
         auto&& press_any_key_to_continue( this auto&& self ) noexcept
         {
             DWORD mode;
@@ -554,6 +553,7 @@ namespace cpp_utils
           : details::basic_window{ .window_handle{ GetConsoleWindow() } }
           , std_input_handle{ GetStdHandle( STD_INPUT_HANDLE ) }
           , std_output_handle{ GetStdHandle( STD_OUTPUT_HANDLE ) }
+          , std_error_handle{ GetStdHandle( STD_ERROR_HANDLE ) }
         { }
         console( const console& ) noexcept = default;
         ~console() noexcept                = default;
